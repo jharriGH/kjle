@@ -112,6 +112,11 @@ def test_format_dossier_shape_and_merge_findings():
     assert d["pain"]["website"] == 40.0 and d["pain"]["pain_score"] == 61.0
 
 
+def test_phones_skip_nulls():
+    d = format_dossier({"id": LID, "phone": "555", "outscraper_phone": None})
+    assert d["contact"]["phones"] == ["555"]
+
+
 def test_latest_findings_picks_newest_per_field():
     rows = [
         {"lead_id": LID, "field": "whatsapp", "value": "new", "source": "s", "seen_at": "2"},

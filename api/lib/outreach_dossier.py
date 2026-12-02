@@ -159,6 +159,8 @@ def build_top_pains(row: dict, limit: int = MAX_TOP_PAINS) -> list[dict]:
 def _dedupe(seq: list) -> list:
     seen, out = set(), []
     for x in seq:
+        if x is None:
+            continue
         k = str(x).strip()
         if k and k not in seen:
             seen.add(k)
