@@ -73,6 +73,7 @@ from .routes import contacts
 from .routes import system_health
 from .routes import health_watchdog
 from .routes import outreach_contract
+from .routes import outreach_api
 from .routes.scheduler import setup_scheduler
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -190,6 +191,7 @@ app.include_router(webhooks.router,               prefix=PREFIX,                
 app.include_router(scheduler.router,              prefix=PREFIX,                  tags=["Scheduler"])
 app.include_router(commander.router,              prefix=PREFIX,                  tags=["Commander"])
 app.include_router(outreach_contract.router,      prefix=PREFIX,                  tags=["Outreach Contract v1"])
+app.include_router(outreach_api.router,           prefix=PREFIX,                  tags=["Outreach API v1 — Dossier/Findings/Signals"])
 app.include_router(dnc.router,                    prefix=PREFIX,                  tags=["DNC"])
 app.include_router(dnc_channel.router,            prefix=PREFIX,                  tags=["DNC — Channel-Aware"])
 app.include_router(local_scraper_ingest.router,   prefix=PREFIX,                  tags=["Ingest — Local Scraper"])
