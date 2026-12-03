@@ -368,6 +368,7 @@ _CONTACTS_ELIGIBLE_KNOWN_PARAMS = frozenset({
     "niche_slug", "title_is_realtor", "state", "city", "cities",
     "email_valid", "email_status", "email_trust", "limit", "offset", "include_total",
     "include_ambiguous", "county", "exclude_campaign_ids", "exclude_days",
+    "exclude_dead_sites",
 })
 
 _CONSUMER_DOMAINS = frozenset({
@@ -399,6 +400,7 @@ async def contacts_eligible_for_campaign(
     include_total: bool = Query(False, description="When true, also compute an estimated total (extra DB round-trip on this 1.7M-row table)."),
     exclude_campaign_ids: Optional[str] = Query(None, description="Comma-separated CampaignEnginez campaign ids (max 10). Contacts whose primary_email was sent by any of them within exclude_days are dropped from the page. e.g. rek_showcase_w1,rek_showcase_w2"),
     exclude_days: int = Query(90, ge=1, le=365, description="Look-back window for exclude_campaign_ids"),
+    exclude_dead_sites: bool = Query(False, description="Opt-in for website-based channels: drop contacts whose linked business has website_status='dead' checked within the last 30 days. Default false = unchanged (email channels unaffected)."),
     x_api_key: str = Header(...),
 ):
     db = get_db()
@@ -496,7 +498,8 @@ async def contacts_eligible_for_campaign(
         if past_end:
             rows = []
         else:
-            data_query = apply_filters(db.table("contacts").select(_ELIGIBLE_SELECT_COLS)).order("id")
+            _sel = _ELIGIBLE_SELECT_COLS + (", business_id" if exclude_dead_sites else "")
+            data_query = apply_filters(db.table("contacts").select(_sel)).order("id")
             if boundary_id is not None:
                 data_query = data_query.gt("id", boundary_id)
             page = data_query.limit(limit).execute()
@@ -504,6 +507,29 @@ async def contacts_eligible_for_campaign(
     except Exception as e:
         _logger.error(f"contacts_eligible_for_campaign fetch failed: {e}")
         raise HTTPException(status_code=500, detail=f"contact_query_failed: {e}")
+
+    excluded_dead_sites = 0
+    if exclude_dead_sites:
+        _biz_ids = list({r["business_id"] for r in rows if r.get("business_id")})
+        _dead_ids: set = set()
+        if _biz_ids:
+            try:
+                from ..lib.dead_site import dead_site_cutoff_iso
+                _dead = (
+                    db.table("leads").select("id")
+                    .in_("id", _biz_ids)
+                    .eq("website_status", "dead")
+                    .gte("website_checked_at", dead_site_cutoff_iso())
+                    .execute()
+                )
+                _dead_ids = {d["id"] for d in (_dead.data or [])}
+            except Exception as exc:
+                # Fail CLOSED on an explicit opt-in: don't hand dead sites to a website channel.
+                _logger.error("exclude_dead_sites lookup failed: %s", exc)
+                raise HTTPException(status_code=503, detail="dead_site_lookup_failed")
+        _before = len(rows)
+        rows = [r for r in rows if r.get("business_id") not in _dead_ids]
+        excluded_dead_sites = _before - len(rows)
 
     excluded_recent = 0
     if exclude_campaign_ids:
@@ -544,6 +570,7 @@ async def contacts_eligible_for_campaign(
         "count_degraded": total is None,
         "contacts": contacts_out,
         "excluded_recent": excluded_recent,
+        **({"excluded_dead_sites": excluded_dead_sites} if exclude_dead_sites else {}),
         "skipped_filters": skipped_filters,
     }
 

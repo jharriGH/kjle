@@ -41,6 +41,14 @@ _MIGRATIONS: list[tuple[str, str]] = [
         "signals: outreach_socials",
         "ALTER TABLE leads ADD COLUMN IF NOT EXISTS outreach_socials JSONB;",
     ),
+    (
+        "signals: website_status",
+        "ALTER TABLE leads ADD COLUMN IF NOT EXISTS website_status TEXT;",
+    ),
+    (
+        "signals: website_checked_at",
+        "ALTER TABLE leads ADD COLUMN IF NOT EXISTS website_checked_at TIMESTAMPTZ;",
+    ),
     # ── Timezone column (already exists; guard with IF NOT EXISTS) ──────────
     (
         "leads: timezone",

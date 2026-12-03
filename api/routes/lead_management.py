@@ -248,6 +248,7 @@ _ELIGIBLE_KNOWN_PARAMS = frozenset({
     "min_word_count", "min_internal_pages", "email_provider", "email_trust",
     "product", "exclude_already_contacted", "cooldown_days", "include_total",
     "city", "has_chatbot", "website_reachable", "quality_tier", "include_ambiguous",
+    "exclude_dead_sites",
 })
 
 
@@ -276,6 +277,7 @@ async def eligible_for_campaign(
     include_total: bool = Query(False, description="Compute the total count (expensive on broad filters); default False returns total=null"),
     city: Optional[str] = Query(None, description="Case-insensitive exact city match (whitespace trimmed). Omit to skip."),
     include_ambiguous: bool = Query(False, description="When false (default), excludes leads where email_ambiguous=true (free-mail mapped to multiple businesses)."),
+    exclude_dead_sites: bool = Query(False, description="Opt-in for website-based channels: drop leads whose website_status='dead' was checked within the last 30 days. Default false = unchanged (email channels unaffected)."),
     x_api_key: str = Header(...),
 ):
     verify_api_key(x_api_key)
@@ -427,6 +429,12 @@ async def eligible_for_campaign(
         # already failed a prior BizReply build
         query = query.is_("bizreply_unbuildable_reason", "null")
         count_query = count_query.is_("bizreply_unbuildable_reason", "null")
+
+    if exclude_dead_sites:
+        from ..lib.dead_site import dead_site_cutoff_iso, dead_site_keep_or
+        ds_or = dead_site_keep_or(dead_site_cutoff_iso())
+        query = query.or_(ds_or)
+        count_query = count_query.or_(ds_or)
 
     # ── cooldown_days: exclude leads contacted within N days ───────────────────
     if cooldown_days is not None and cooldown_days > 0:

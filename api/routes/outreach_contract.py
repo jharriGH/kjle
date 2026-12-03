@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, field_validator
 
 from ..database import get_db
+from ..lib.dead_site import dead_site_cutoff_iso, dead_site_keep_or, derive_website_status
 from ..lib.phone_utils import normalize_phone
 from ..lib.tz_backfill import run_tz_backfill_chunk
 
@@ -234,6 +235,7 @@ class LeadFilters(BaseModel):
 class LeadSearchRequest(BaseModel):
     filters:     Optional[LeadFilters] = None
     exclude_dnc: bool                  = True
+    exclude_dead_sites: bool           = False
     cursor:      Optional[str]         = None
     limit:       int                   = 100
 
@@ -245,6 +247,7 @@ class LeadSearchRequest(BaseModel):
 
 class LeadCountRequest(BaseModel):
     filters: Optional[LeadFilters] = None
+    exclude_dead_sites: bool = False
 
 
 class DncCheckItem(BaseModel):
@@ -288,6 +291,11 @@ class SignalItem(BaseModel):
     builder:             Optional[str]  = None
     phones:              Optional[list[str]] = None
     socials:             Optional[dict]  = None
+    website_is_parked:   Optional[bool] = None
+    website_status_code: Optional[int]  = None
+    website_reachable:   Optional[bool] = None
+    website_status:      Optional[str]  = None
+    scanned_at:          Optional[datetime] = None
 
 
 class SignalsRequest(BaseModel):
@@ -296,7 +304,8 @@ class SignalsRequest(BaseModel):
 
 # ── Filter builder ────────────────────────────────────────────────────────────
 
-def _apply_filters(q, filters: Optional[LeadFilters], exclude_dnc: bool):
+def _apply_filters(q, filters: Optional[LeadFilters], exclude_dnc: bool,
+                   exclude_dead_sites: bool = False):
     """Apply LeadFilters to a supabase query builder and return it."""
     q = q.eq("is_active", True)
     if filters:
@@ -324,6 +333,8 @@ def _apply_filters(q, filters: Optional[LeadFilters], exclude_dnc: bool):
                 q = q.not_.is_("email", "null").neq("email", "")
     if exclude_dnc:
         q = q.neq("do_not_contact", True)
+    if exclude_dead_sites:
+        q = q.or_(dead_site_keep_or(dead_site_cutoff_iso()))
     return q
 
 
@@ -337,7 +348,7 @@ async def outreach_leads_search(req: LeadSearchRequest):
     """
     db = get_db()
     q = db.table("leads").select(_LEAD_SELECT_COLS)
-    q = _apply_filters(q, req.filters, req.exclude_dnc)
+    q = _apply_filters(q, req.filters, req.exclude_dnc, req.exclude_dead_sites)
     q = q.order("id", desc=False)
     if req.cursor:
         try:
@@ -387,7 +398,7 @@ async def outreach_leads_count(req: LeadCountRequest):
             and (not filters.signals or _all_signal_null(filters.signals))
         )
     )
-    if _broad and filters and filters.niche_slugs:
+    if _broad and not req.exclude_dead_sites and filters and filters.niche_slugs:
         cached_count = _count_from_stats_cache(db, filters.niche_slugs)
         if cached_count is not None:
             return {"count": cached_count, "as_of": as_of, "source": "cache"}
@@ -395,7 +406,7 @@ async def outreach_leads_count(req: LeadCountRequest):
     # Exact count
     try:
         q = db.table("leads").select("id", count="exact")
-        q = _apply_filters(q, filters, exclude_dnc=True)
+        q = _apply_filters(q, filters, exclude_dnc=True, exclude_dead_sites=req.exclude_dead_sites)
         res = q.limit(1).execute()
         return {"count": res.count or 0, "as_of": as_of, "source": "exact"}
     except Exception as exc:
@@ -697,6 +708,26 @@ async def outreach_signals(
             payload["mobile_friendly"] = item.mobile_ok
         if item.socials is not None:
             payload["outreach_socials"] = item.socials
+
+        # Dead-site / website-health signal (additive; only when a website field is present)
+        if item.website_is_parked is not None:
+            payload["website_is_parked"] = item.website_is_parked
+        if item.website_status_code is not None:
+            payload["website_status_code"] = item.website_status_code
+        if item.website_reachable is not None:
+            payload["website_reachable"] = item.website_reachable
+        w_status = derive_website_status(
+            item.site_dead, item.website_is_parked, item.website_status_code,
+            item.website_reachable, item.website_status,
+        )
+        if w_status is not None:
+            payload["website_status"] = w_status
+            scan_dt = item.scanned_at or datetime.now(timezone.utc)
+            if scan_dt.tzinfo is None:
+                scan_dt = scan_dt.replace(tzinfo=timezone.utc)
+            payload["website_checked_at"] = scan_dt.isoformat()
+            if w_status == "dead" and "site_dead" not in payload:
+                payload["site_dead"] = True
 
         if len(payload) == 1:  # only updated_at
             continue
