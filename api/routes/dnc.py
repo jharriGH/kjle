@@ -36,6 +36,7 @@ from ..lib.carrier_lookup import lookup_line_type_from_prefix
 from ..lib.phone_filters import classify_phone_quality
 from ..lib.phone_utils import normalize_phone
 from ..lib.tcpa_check import is_tcpa_litigator
+from ..lib.dnc_hardening import AuditQueue, cache as dnc_cache
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +162,13 @@ def _upsert_admin_setting(key: str, value: str) -> None:
         logger.warning(f"dnc: admin_settings upsert failed for {key}: {e}")
 
 
+def _audit_insert_batch(rows: list) -> None:
+    get_db().table("dnc_audit_log").insert(rows).execute()
+
+
+_audit_queue = AuditQueue(_audit_insert_batch)
+
+
 def _audit(
     *,
     phone: Optional[str],
@@ -175,22 +183,18 @@ def _audit(
     # Coerce empty/blank uuid fields to None — Postgres rejects "" as a UUID (22P02).
     if not (requesting_lead_id or "").strip():
         requesting_lead_id = None
-    try:
-        db = get_db()
-        db.table("dnc_audit_log").insert({
-            "phone":              phone,
-            "source":             source,
-            "result":             result,
-            "is_dnc":             is_dnc,
-            "cost_usd":           cost_usd,
-            "requesting_lead_id": requesting_lead_id,
-            "error":              error,
-            "metadata":           metadata or {},
-            "occurred_at":        _now_iso(),
-        }).execute()
-    except Exception as e:
-        # Auditing must never break the request path.
-        logger.warning(f"dnc: audit insert failed: {e}")
+    # Non-blocking: enqueue; a background thread batch-inserts. Never raises.
+    _audit_queue.put({
+        "phone":              phone,
+        "source":             source,
+        "result":             result,
+        "is_dnc":             is_dnc,
+        "cost_usd":           cost_usd,
+        "requesting_lead_id": requesting_lead_id,
+        "error":              error,
+        "metadata":           metadata or {},
+        "occurred_at":        _now_iso(),
+    })
 
 
 def _serialize_response(
@@ -218,7 +222,7 @@ def _serialize_response(
     }
 
 
-async def _perform_check(
+async def _perform_check_uncached(
     raw_phone: str,
     source: str,
     lead_id: Optional[str],
@@ -596,6 +600,28 @@ async def _perform_check(
     )
 
 
+async def _perform_check(
+    raw_phone: str,
+    source: str,
+    lead_id: Optional[str],
+    background_tasks: Optional[BackgroundTasks] = None,
+) -> dict:
+    """Per-phone TTL memo in front of the full pipeline (see lib/dnc_hardening).
+    Only definitive results are memoized (errors / is_dnc=None never are)."""
+    phone = normalize_phone(raw_phone)
+    if not phone:  # let the pipeline raise the identical 400
+        return await _perform_check_uncached(raw_phone, source, lead_id, background_tasks)
+    hit = dnc_cache.get("phone", phone, "chk")
+    if hit is not None:
+        hit["cost_usd"] = 0.0
+        return hit
+    token = dnc_cache.begin()
+    res = await _perform_check_uncached(raw_phone, source, lead_id, background_tasks)
+    if res.get("is_dnc") is not None and not res.get("error"):
+        dnc_cache.put("phone", phone, res, bool(res["is_dnc"]), token, "chk")
+    return res
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Email-side helpers (Phase 3: companion to phone DNC check)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -619,12 +645,18 @@ async def _perform_email_check(raw_email: str, source: str) -> dict:
             detail=f"invalid_email_format: could not normalize {raw_email!r}",
         )
 
+    hit = dnc_cache.get("email", email, "chk")
+    if hit is not None:
+        return hit
+    token = dnc_cache.begin()
+
     db = get_db()
     src = source or "unknown"
 
     is_suppressed = False
     reason = ""
     metadata: dict = {}
+    lookup_ok = True
 
     try:
         res = (
@@ -642,6 +674,7 @@ async def _perform_email_check(raw_email: str, source: str) -> dict:
         logger.warning(f"dnc: email_suppressions read failed for {email}: {e}")
         # Treat lookup failure as 'clean' for the response, but flag in audit.
         metadata = {"lookup_error": str(e)[:200]}
+        lookup_ok = False
 
     # Audit row — phone column NULL since this is an email lookup
     _audit(
@@ -651,12 +684,15 @@ async def _perform_email_check(raw_email: str, source: str) -> dict:
         metadata={"email": email, **metadata},
     )
 
-    return {
+    out = {
         "is_suppressed":     is_suppressed,
         "reason":            reason,
         "result_source":     "internal_suppression" if is_suppressed else "clean",
         "email_normalized":  email,
     }
+    if lookup_ok:
+        dnc_cache.put("email", email, out, is_suppressed, token, "chk")
+    return out
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -737,7 +773,9 @@ async def dnc_add(body: AddSuppressionRequest):
         db.table("dnc_suppressions").upsert(payload, on_conflict="phone").execute()
     except Exception as e:
         logger.error(f"dnc: suppression upsert failed for {phone}: {e}")
+        dnc_cache.evict_phone(phone)
         raise HTTPException(status_code=500, detail=f"suppression_write_failed: {e}")
+    dnc_cache.evict_phone(phone)
 
     # Invalidate any cache entry — set expires_at to past so subsequent /check
     # will re-evaluate via suppression hit.

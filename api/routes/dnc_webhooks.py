@@ -25,6 +25,7 @@ from pydantic import BaseModel
 
 from ..database import get_db
 from ..lib.phone_utils import normalize_phone
+from ..lib.dnc_hardening import cache as _dnc_cache
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -138,6 +139,7 @@ async def _add_phone_suppression(
     }
     try:
         db.table("dnc_suppressions").upsert(payload, on_conflict="phone").execute()
+        _dnc_cache.evict_phone(norm)
     except Exception as e:
         logger.error(f"dnc_webhooks: phone suppression upsert failed for {norm}: {e}")
         _audit(phone=norm, email=None, source=source, result="error",
@@ -188,6 +190,7 @@ async def _add_email_suppression(
     }
     try:
         db.table("email_suppressions").upsert(payload, on_conflict="email").execute()
+        _dnc_cache.evict_email(norm)
     except Exception as e:
         logger.error(f"dnc_webhooks: email suppression upsert failed for {norm}: {e}")
         _audit(phone=None, email=norm, source=source, result="error",

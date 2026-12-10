@@ -33,6 +33,7 @@ from pydantic import BaseModel, field_validator
 from ..database import get_db
 from ..lib.dead_site import dead_site_cutoff_iso, dead_site_keep_or, derive_website_status
 from ..lib.phone_utils import normalize_phone
+from ..lib.dnc_hardening import cache as _dnc_cache
 from ..lib.tz_backfill import run_tz_backfill_chunk
 
 logger = logging.getLogger(__name__)
@@ -471,22 +472,39 @@ async def outreach_dnc_check(req: DncCheckRequest):
 
     blocked: dict[int, str] = {}  # index → reason
 
+    # Per-identifier TTL cache (lib/dnc_hardening): value = blocked-reason or "".
+    # Only successful lookups are stored; failures are never cached.
+    token = _dnc_cache.begin()
+
     # Email batch check
     if emails:
         email_vals = [e for _, e in emails if e]
-        try:
-            res = (
-                db.table("email_suppressions")
-                .select("email,reason")
-                .in_("email", email_vals)
-                .execute()
-            )
-            suppressed_emails = {r["email"]: r.get("reason", "suppressed") for r in (res.data or [])}
-            for idx, email in emails:
-                if email in suppressed_emails:
-                    blocked[idx] = f"email_suppressed:{suppressed_emails[email]}"
-        except Exception as exc:
-            logger.warning(f"[dnc/check] email_suppressions lookup failed: {exc}")
+        reasons: dict[str, str] = {}
+        misses = []
+        for e in dict.fromkeys(email_vals):
+            c = _dnc_cache.get("email", e, "batch")
+            if c is None:
+                misses.append(e)
+            else:
+                reasons[e] = c
+        if misses:
+            try:
+                res = (
+                    db.table("email_suppressions")
+                    .select("email,reason")
+                    .in_("email", misses)
+                    .execute()
+                )
+                suppressed_emails = {r["email"]: r.get("reason", "suppressed") for r in (res.data or [])}
+                for e in misses:
+                    r = f"email_suppressed:{suppressed_emails[e]}" if e in suppressed_emails else ""
+                    reasons[e] = r
+                    _dnc_cache.put("email", e, r, bool(r), token, "batch")
+            except Exception as exc:
+                logger.warning(f"[dnc/check] email_suppressions lookup failed: {exc}")
+        for idx, email in emails:
+            if reasons.get(email):
+                blocked[idx] = reasons[email]
 
     # Phone batch check — check dnc_suppressions
     if phones:
@@ -495,43 +513,66 @@ async def outreach_dnc_check(req: DncCheckRequest):
             norm = normalize_phone(raw_phone or "")
             normalized_phones.append((idx, norm))
 
-        phone_vals = [p for _, p in normalized_phones if p]
-        if phone_vals:
+        phone_reasons: dict[str, str] = {}
+        phone_misses = []
+        for p in dict.fromkeys(p for _, p in normalized_phones if p):
+            c = _dnc_cache.get("phone", p, "batch")
+            if c is None:
+                phone_misses.append(p)
+            else:
+                phone_reasons[p] = c
+        if phone_misses:
+            sup_ok = False
+            suppressed_phones: dict[str, str] = {}
             try:
                 res = (
                     db.table("dnc_suppressions")
                     .select("phone,reason")
-                    .in_("phone", phone_vals)
+                    .in_("phone", phone_misses)
                     .execute()
                 )
                 suppressed_phones = {r["phone"]: r.get("reason", "suppressed") for r in (res.data or [])}
-                for idx, norm in normalized_phones:
-                    if norm and norm in suppressed_phones:
-                        blocked[idx] = f"phone_suppressed:{suppressed_phones[norm]}"
+                sup_ok = True
             except Exception as exc:
                 logger.warning(f"[dnc/check] dnc_suppressions lookup failed: {exc}")
-
-        # Also check do_not_contact on leads table for phones
-        for idx, norm in normalized_phones:
-            if norm and idx not in blocked:
+            for p in phone_misses:
+                if p in suppressed_phones:
+                    r = f"phone_suppressed:{suppressed_phones[p]}"
+                    phone_reasons[p] = r
+                    _dnc_cache.put("phone", p, r, True, token, "batch")
+                    continue
+                # Also check do_not_contact on leads table for phones
+                lead_ok = True
+                r = ""
                 try:
                     res = (
                         db.table("leads")
                         .select("id")
-                        .eq("phone", norm)
+                        .eq("phone", p)
                         .eq("do_not_contact", True)
                         .limit(1)
                         .execute()
                     )
                     if res.data:
-                        blocked[idx] = "lead_dnc"
+                        r = "lead_dnc"
                 except Exception:
-                    pass
+                    lead_ok = False
+                phone_reasons[p] = r
+                if sup_ok and lead_ok:
+                    _dnc_cache.put("phone", p, r, bool(r), token, "batch")
+        for idx, norm in normalized_phones:
+            if norm and phone_reasons.get(norm):
+                blocked[idx] = phone_reasons[norm]
 
     # Domain batch check — check email_suppressions for @domain entries
     if domains:
         for idx, domain in domains:
             if not domain or idx in blocked:
+                continue
+            c = _dnc_cache.get("domain", domain, "batch")
+            if c is not None:
+                if c:
+                    blocked[idx] = c
                 continue
             try:
                 # Check if any suppression exists with this domain
@@ -542,8 +583,10 @@ async def outreach_dnc_check(req: DncCheckRequest):
                     .limit(1)
                     .execute()
                 )
-                if res.data:
-                    blocked[idx] = f"domain_suppressed:{res.data[0].get('reason','suppressed')}"
+                r = f"domain_suppressed:{res.data[0].get('reason','suppressed')}" if res.data else ""
+                _dnc_cache.put("domain", domain, r, bool(r), token, "batch")
+                if r:
+                    blocked[idx] = r
             except Exception as exc:
                 logger.warning(f"[dnc/check] domain lookup failed for {domain!r}: {exc}")
 
@@ -594,6 +637,7 @@ async def outreach_dnc_write(
     if req.email:
         email = (req.email or "").strip().lower()
         if email and "@" in email:
+            _dnc_cache.evict_email(email)
             try:
                 db.table("email_suppressions").upsert(
                     {"email": email, "reason": req.reason, "source": req.source},
@@ -604,14 +648,17 @@ async def outreach_dnc_write(
                     "do_not_contact": True,
                     "updated_at": now_iso,
                 }).eq("email", email).execute()
+                _dnc_cache.evict_email(email)
                 written.append(f"email:{email}")
             except Exception as exc:
+                _dnc_cache.evict_email(email)
                 logger.error(f"[POST /dnc] email write failed: {exc}")
                 errors.append(f"email_write_failed:{str(exc)[:80]}")
 
     if req.phone:
         norm = normalize_phone(req.phone)
         if norm:
+            _dnc_cache.evict_phone(norm)
             try:
                 db.table("dnc_suppressions").upsert(
                     {
@@ -629,8 +676,10 @@ async def outreach_dnc_write(
                 db.table("leads").update({
                     "do_not_contact": True, "updated_at": now_iso,
                 }).eq("phone", norm).execute()
+                _dnc_cache.evict_phone(norm)
                 written.append(f"phone:{norm}")
             except Exception as exc:
+                _dnc_cache.evict_phone(norm)
                 logger.error(f"[POST /dnc] phone write failed: {exc}")
                 errors.append(f"phone_write_failed:{str(exc)[:80]}")
         else:
@@ -640,13 +689,16 @@ async def outreach_dnc_write(
         domain = (req.domain or "").strip().lower().lstrip("@")
         if domain and "." in domain:
             sentinel_email = f"@{domain}"
+            _dnc_cache.evict_domain(domain)
             try:
                 db.table("email_suppressions").upsert(
                     {"email": sentinel_email, "reason": req.reason, "source": req.source},
                     on_conflict="email",
                 ).execute()
+                _dnc_cache.evict_domain(domain)
                 written.append(f"domain:{domain}")
             except Exception as exc:
+                _dnc_cache.evict_domain(domain)
                 logger.error(f"[POST /dnc] domain write failed: {exc}")
                 errors.append(f"domain_write_failed:{str(exc)[:80]}")
 
