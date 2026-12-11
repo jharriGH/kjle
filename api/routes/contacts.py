@@ -369,7 +369,61 @@ _CONTACTS_ELIGIBLE_KNOWN_PARAMS = frozenset({
     "email_valid", "email_status", "email_trust", "limit", "offset", "include_total",
     "include_ambiguous", "county", "exclude_campaign_ids", "exclude_days",
     "exclude_dead_sites",
+    "has_contact_form", "vertical", "min_pain_score", "exclude_recently_contacted",
+    "product", "after_id", "include_lead_fields",
 })
+
+_LEAD_SELECT_COLS = (
+    "id, website, niche_slug, category, pain_score, city, state, "
+    "website_status, website_checked_at, last_contacted_at, website_has_contact_form"
+)
+_LEAD_SCAN_BATCH = 500      # contacts examined per keyset batch in lead-filter mode
+_LEAD_SCAN_MAX_BATCHES = 8  # per request; caller continues via next_after_id
+_LEAD_IN_CHUNK = 100        # ids per PostgREST in_() (URL length)
+
+
+def _lead_lookup(db, biz_ids, *, has_contact_form, niches, min_pain_score, filtering) -> dict:
+    """{lead_id: lead_row}. When `filtering`, DNC/inactive/opt-out rows are always
+    excluded (global + permanent) and the optional lead filters are applied
+    server-side. Raises on DB failure (callers fail CLOSED)."""
+    from ..lib.contact_frequency import DNC_BLOCKED_STATUSES
+    out: dict = {}
+    for i in range(0, len(biz_ids), _LEAD_IN_CHUNK):
+        q = db.table("leads").select(_LEAD_SELECT_COLS).in_("id", biz_ids[i:i + _LEAD_IN_CHUNK])
+        if filtering:
+            q = q.eq("is_active", True).or_("do_not_contact.is.null,do_not_contact.is.false")
+            q = q.or_("dnc_status.is.null,dnc_status.not.in.(" + ",".join(DNC_BLOCKED_STATUSES) + ")")
+            if has_contact_form is not None:
+                q = q.eq("website_has_contact_form", has_contact_form)
+            if niches:
+                q = q.in_("niche_slug", niches)
+            if min_pain_score is not None:
+                q = q.gte("pain_score", min_pain_score)
+        for r in (q.execute().data or []):
+            out[str(r["id"])] = r
+    return out
+
+
+def _lead_fields(contact: dict, lead: Optional[dict], summary: Optional[dict]) -> dict:
+    from ..lib.contact_frequency import vertical_for_niche
+    lead = lead or {}
+    summary = summary or {}
+    return {
+        "kjle_lead_id": contact.get("business_id"),
+        "website": lead.get("website"),
+        "vertical": vertical_for_niche(lead.get("niche_slug")) or lead.get("niche_slug"),
+        "category": lead.get("niche_slug"),
+        "category_raw": lead.get("category"),
+        "pain_score": lead.get("pain_score"),
+        "has_contact_form": lead.get("website_has_contact_form"),
+        "lead_city": lead.get("city"),
+        "lead_state": lead.get("state"),
+        "website_status": lead.get("website_status"),
+        "website_checked_at": lead.get("website_checked_at"),
+        "last_contacted_at": summary.get("last_contacted_at") or lead.get("last_contacted_at"),
+        "last_contacted_by_product": summary.get("last_contacted_by_product") or {},
+    }
+
 
 _CONSUMER_DOMAINS = frozenset({
     "gmail.com", "googlemail.com",
@@ -401,10 +455,28 @@ async def contacts_eligible_for_campaign(
     exclude_campaign_ids: Optional[str] = Query(None, description="Comma-separated CampaignEnginez campaign ids (max 10). Contacts whose primary_email was sent by any of them within exclude_days are dropped from the page. e.g. rek_showcase_w1,rek_showcase_w2"),
     exclude_days: int = Query(90, ge=1, le=365, description="Look-back window for exclude_campaign_ids"),
     exclude_dead_sites: bool = Query(False, description="Opt-in for website-based channels: drop contacts whose linked business has website_status='dead' checked within the last 30 days. Default false = unchanged (email channels unaffected)."),
+    has_contact_form: Optional[bool] = Query(None, description="Lead-level: restrict to linked businesses whose leads.website_has_contact_form equals this value. Enables lead-filter mode."),
+    vertical: Optional[str] = Query(None, description="Lead-level: vertical group (construction_contractors|retail|real_estate|medical_health|restaurant_food) or a raw niche_slug; comma-separated allowed. Enables lead-filter mode."),
+    min_pain_score: Optional[float] = Query(None, description="Lead-level: minimum leads.pain_score (inclusive). Enables lead-filter mode."),
+    exclude_recently_contacted: bool = Query(False, description="Lead-level: drop businesses violating the contact-frequency rule: contacted by ANY product within 30d, or by `product` within 90d. Fails closed (503) if history can't be read. Enables lead-filter mode."),
+    product: Optional[str] = Query(None, description="Caller product slug (e.g. rek, bizreply). Used by exclude_recently_contacted for the 90-day per-product window."),
+    after_id: Optional[str] = Query(None, description="Lead-filter mode cursor: continue after this contact id (use next_after_id from the previous response). offset is ignored in this mode."),
+    include_lead_fields: bool = Query(False, description="Attach kjle_lead_id/website/vertical/pain_score/liveness/last-contact fields without filtering. Implied by any lead-level filter."),
     x_api_key: str = Header(...),
 ):
     db = get_db()
     caller = verify_contacts_read_key(x_api_key, db)
+
+    lead_mode = (has_contact_form is not None or bool(vertical) or min_pain_score is not None
+                 or exclude_recently_contacted)
+    lead_fields_mode = lead_mode or include_lead_fields
+    explicit_niche = "niche_slug" in request.query_params
+    _vert_niches: List[str] = []
+    if vertical:
+        from ..lib.contact_frequency import niches_for_vertical
+        for _v in vertical.split(","):
+            if _v.strip():
+                _vert_niches += niches_for_vertical(_v)
 
     skipped_filters: List[str] = []
     for _qk in request.query_params:
@@ -412,7 +484,12 @@ async def contacts_eligible_for_campaign(
             skipped_filters.append(f"unrecognized:{_qk}")
 
     def apply_filters(q):
-        q = q.eq("niche_slug", niche_slug)
+        # In lead-filter mode the realestate default must not silently scope a
+        # cross-vertical query; only an explicit niche_slug applies there.
+        if not lead_mode or explicit_niche:
+            q = q.eq("niche_slug", niche_slug)
+        if lead_mode:
+            q = q.not_.is_("business_id", "null")
         if title_is_realtor:
             # Precomputed + indexed (idx_contacts_realtor_eligible) -- the raw
             # title ~* regex over the full 1.69M-row table had no index support
@@ -452,7 +529,9 @@ async def contacts_eligible_for_campaign(
         return q
 
     total = None
-    if include_total:
+    if include_total and lead_mode:
+        skipped_filters.append("include_total_unsupported_in_lead_filter_mode")
+    elif include_total:
         try:
             # "exact", not "estimated" -- the planner's row estimate for this
             # filter combination (niche_slug + is_realtor + email_trust, all
@@ -477,33 +556,94 @@ async def contacts_eligible_for_campaign(
     # index-only scan. The actual page of full rows is always a tight
     # `id > boundary ORDER BY id LIMIT n` range scan, so page depth doesn't
     # degrade the way raw OFFSET + an unindexed regex filter did.
+    from ..lib.contact_frequency import fetch_contact_summary, violates_frequency_rule
+    lead_rows_by_id: dict = {}
+    summaries: dict = {}
+    next_after_id = None
+    excluded_frequency = {"any_product_30d": 0, "per_product_90d": 0}
+    if lead_mode:
+        if offset:
+            skipped_filters.append("offset_ignored_in_lead_filter_mode_use_after_id")
+        if exclude_recently_contacted and not product:
+            skipped_filters.append("product_missing_per_product_90d_rule_not_applied")
+        rows = []
+        cursor = after_id
+        exhausted = False
+        try:
+            for _ in range(_LEAD_SCAN_MAX_BATCHES):
+                bq = (apply_filters(db.table("contacts").select(_ELIGIBLE_SELECT_COLS + ", business_id"))
+                      .order("id"))
+                if cursor is not None:
+                    bq = bq.gt("id", cursor)
+                batch = bq.limit(_LEAD_SCAN_BATCH).execute().data or []
+                if not batch:
+                    exhausted = True
+                    break
+                biz = list({str(r["business_id"]) for r in batch if r.get("business_id")})
+                leads = _lead_lookup(db, biz, has_contact_form=has_contact_form,
+                                     niches=_vert_niches, min_pain_score=min_pain_score, filtering=True)
+                sums = fetch_contact_summary(
+                    db, list(leads.keys()),
+                    {i: l.get("last_contacted_at") for i, l in leads.items()},
+                )
+                hit_limit = False
+                for r in batch:
+                    cursor = r["id"]
+                    lead = leads.get(str(r.get("business_id")))
+                    if lead is None:
+                        continue
+                    sm = sums.get(str(lead["id"]))
+                    if exclude_recently_contacted:
+                        why = violates_frequency_rule(sm, product)
+                        if why:
+                            excluded_frequency[why] += 1
+                            continue
+                    rows.append(r)
+                    lead_rows_by_id[str(lead["id"])] = lead
+                    summaries[str(lead["id"])] = sm
+                    if len(rows) >= limit:
+                        hit_limit = True
+                        break
+                if hit_limit:
+                    break
+                if len(batch) < _LEAD_SCAN_BATCH:
+                    exhausted = True
+                    break
+            next_after_id = None if exhausted else cursor
+        except HTTPException:
+            raise
+        except Exception as e:
+            _logger.error(f"contacts_eligible_for_campaign lead-filter failed: {e}")
+            # Fail CLOSED: never hand back unfiltered rows when a lead-level filter was asked for.
+            raise HTTPException(status_code=503, detail=f"lead_filter_lookup_failed: {e}")
     try:
-        past_end = False
-        boundary_id = None
-        if offset > 0:
-            boundary_page = (
-                apply_filters(db.table("contacts").select("id"))
-                .order("id")
-                .range(offset - 1, offset - 1)
-                .execute()
-            )
-            boundary_rows = boundary_page.data or []
-            if boundary_rows:
-                boundary_id = boundary_rows[0]["id"]
-            else:
-                # offset is past the end of the matching set -- 200 + empty,
-                # not a 500 (Bug 2).
-                past_end = True
+        if not lead_mode:
+            past_end = False
+            boundary_id = None
+            if offset > 0:
+                boundary_page = (
+                    apply_filters(db.table("contacts").select("id"))
+                    .order("id")
+                    .range(offset - 1, offset - 1)
+                    .execute()
+                )
+                boundary_rows = boundary_page.data or []
+                if boundary_rows:
+                    boundary_id = boundary_rows[0]["id"]
+                else:
+                    # offset is past the end of the matching set -- 200 + empty,
+                    # not a 500 (Bug 2).
+                    past_end = True
 
-        if past_end:
-            rows = []
-        else:
-            _sel = _ELIGIBLE_SELECT_COLS + (", business_id" if exclude_dead_sites else "")
-            data_query = apply_filters(db.table("contacts").select(_sel)).order("id")
-            if boundary_id is not None:
-                data_query = data_query.gt("id", boundary_id)
-            page = data_query.limit(limit).execute()
-            rows = page.data or []
+            if past_end:
+                rows = []
+            else:
+                _sel = _ELIGIBLE_SELECT_COLS + (", business_id" if (exclude_dead_sites or lead_fields_mode) else "")
+                data_query = apply_filters(db.table("contacts").select(_sel)).order("id")
+                if boundary_id is not None:
+                    data_query = data_query.gt("id", boundary_id)
+                page = data_query.limit(limit).execute()
+                rows = page.data or []
     except Exception as e:
         _logger.error(f"contacts_eligible_for_campaign fetch failed: {e}")
         raise HTTPException(status_code=500, detail=f"contact_query_failed: {e}")
@@ -546,6 +686,19 @@ async def contacts_eligible_for_campaign(
             rows = [r for r in rows if (r.get("primary_email") or "").strip().lower() not in _seen]
             excluded_recent = _before - len(rows)
 
+    if include_lead_fields and not lead_mode and rows:
+        try:
+            _b = list({str(r["business_id"]) for r in rows if r.get("business_id")})
+            lead_rows_by_id = _lead_lookup(db, _b, has_contact_form=None, niches=[],
+                                           min_pain_score=None, filtering=False)
+            summaries = fetch_contact_summary(
+                db, list(lead_rows_by_id.keys()),
+                {i: l.get("last_contacted_at") for i, l in lead_rows_by_id.items()},
+            )
+        except Exception as exc:
+            _logger.error("include_lead_fields lookup failed: %s", exc)
+            raise HTTPException(status_code=503, detail="lead_fields_lookup_failed")
+
     contacts_out = [
         {
             "id": r.get("id"),
@@ -559,6 +712,8 @@ async def contacts_eligible_for_campaign(
             "city": r.get("city"),
             "state": r.get("state"),
             "county": r.get("county"),
+            **(_lead_fields(r, lead_rows_by_id.get(str(r.get("business_id"))),
+                            summaries.get(str(r.get("business_id")))) if lead_fields_mode else {}),
         }
         for r in rows
     ]
@@ -570,8 +725,90 @@ async def contacts_eligible_for_campaign(
         "count_degraded": total is None,
         "contacts": contacts_out,
         "excluded_recent": excluded_recent,
+        **({"excluded_frequency": excluded_frequency, "next_after_id": next_after_id,
+            "frequency_rule": {"per_product_days": 90, "any_product_days": 30}} if lead_mode else {}),
         **({"excluded_dead_sites": excluded_dead_sites} if exclude_dead_sites else {}),
         "skipped_filters": skipped_filters,
+    }
+
+
+# ─────────────────────────────────────────────────
+# GET /kjle/v1/contacts/form-pool
+# Business-level (leads) companion to eligible-for-campaign for website-form
+# channels (ContactEnginez): the form pool is leads, most of which have no
+# contacts row. Same auth (master or contacts:read consumer key), same
+# lead fields + contact-frequency rule. Read-only. Ranked pain_score desc.
+# ─────────────────────────────────────────────────
+
+@router.get("/contacts/form-pool")
+async def contacts_form_pool(
+    request: Request,
+    has_contact_form: bool = Query(True),
+    vertical: Optional[str] = Query(None, description="Vertical group (construction_contractors|retail|real_estate|medical_health|restaurant_food) or raw niche_slug; comma-separated allowed"),
+    min_pain_score: Optional[float] = Query(None),
+    state: Optional[str] = Query(None),
+    city: Optional[str] = Query(None, description="Case-insensitive exact city"),
+    exclude_recently_contacted: bool = Query(False, description="Drop businesses contacted by ANY product <30d or by `product` <90d. Fails closed (503)."),
+    product: Optional[str] = Query(None),
+    exclude_dead_sites: bool = Query(False),
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0, le=100000, description="Deep paging is slow; use the ranked export for bulk"),
+    x_api_key: str = Header(...),
+):
+    from ..lib.contact_frequency import (DNC_BLOCKED_STATUSES, fetch_contact_summary,
+                                         niches_for_vertical, violates_frequency_rule)
+    db = get_db()
+    verify_contacts_read_key(x_api_key, db)
+    niches: List[str] = []
+    for _v in (vertical or "").split(","):
+        if _v.strip():
+            niches += niches_for_vertical(_v)
+    skipped_filters: List[str] = [f"unrecognized:{k}" for k in request.query_params
+                                  if k not in {"has_contact_form", "vertical", "min_pain_score", "state", "city",
+                                               "exclude_recently_contacted", "product", "exclude_dead_sites",
+                                               "limit", "offset"}]
+    if exclude_recently_contacted and not product:
+        skipped_filters.append("product_missing_per_product_90d_rule_not_applied")
+    try:
+        q = (db.table("leads").select(_LEAD_SELECT_COLS)
+             .eq("is_active", True).eq("website_has_contact_form", has_contact_form)
+             .or_("do_not_contact.is.null,do_not_contact.is.false")
+             .or_("dnc_status.is.null,dnc_status.not.in.(" + ",".join(DNC_BLOCKED_STATUSES) + ")"))
+        if niches:
+            q = q.in_("niche_slug", niches)
+        if min_pain_score is not None:
+            q = q.gte("pain_score", min_pain_score)
+        if state:
+            q = q.eq("state", state.upper())
+        if city and city.strip():
+            q = q.ilike("city", city.strip())
+        if exclude_dead_sites:
+            from ..lib.dead_site import dead_site_cutoff_iso, dead_site_keep_or
+            q = q.or_(dead_site_keep_or(dead_site_cutoff_iso()))
+        leads = (q.order("pain_score", desc=True, nullsfirst=False).order("id")
+                 .range(offset, offset + limit - 1).execute().data or [])
+        sums = fetch_contact_summary(db, [str(l["id"]) for l in leads],
+                                     {str(l["id"]): l.get("last_contacted_at") for l in leads})
+    except Exception as exc:
+        _logger.error("contacts_form_pool failed: %s", exc)
+        raise HTTPException(status_code=503, detail=f"form_pool_query_failed: {exc}")
+
+    excluded = {"any_product_30d": 0, "per_product_90d": 0}
+    out = []
+    for l in leads:
+        sm = sums.get(str(l["id"]))
+        if exclude_recently_contacted:
+            why = violates_frequency_rule(sm, product)
+            if why:
+                excluded[why] += 1
+                continue
+        out.append(_lead_fields({"business_id": l["id"]}, l, sm))
+    return {
+        "count": len(out), "scanned": len(leads), "offset": offset, "limit": limit,
+        "next_offset": offset + limit if len(leads) == limit else None,
+        "excluded_frequency": excluded,
+        "frequency_rule": {"per_product_days": 90, "any_product_days": 30},
+        "leads": out, "skipped_filters": skipped_filters,
     }
 
 
