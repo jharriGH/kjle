@@ -92,6 +92,13 @@ EMAIL_CLEAN_NIGHTLY_SLEEP  = 1.5    # seconds between each Truelist request
 EMAIL_CLEAN_TRUELIST_URL   = "https://api.truelist.io/api/v1/verify_inline"
 EMAIL_CLEAN_MAX_RETRIES    = 3
 EMAIL_CLEAN_RETRY_BACKOFF  = 3.0    # seconds to wait on 429
+# KJLE_THROUGHPUT_50K (2026-12-11): nightly Truelist submission cap + pacing.
+# Backlog order is unchanged: never-cleaned leads (email_cleaned_at IS NULL) first,
+# then 90d-old 'unknown' re-validation top-up. Override via admin_settings
+# key email_clean_daily_cap. Truelist hard cap is 1 request/sec -> every
+# submission chunk is spaced >= EMAIL_CLEAN_SUBMIT_MIN_INTERVAL_S apart.
+EMAIL_CLEAN_DAILY_CAP_DEFAULT      = 50_000
+EMAIL_CLEAN_SUBMIT_MIN_INTERVAL_S  = 1.0
 
 # Website audit nightly — free httpx path, no Firecrawl cost
 WEBSITE_AUDIT_NIGHTLY_LIMIT       = 15_000  # leads per run, overridable via admin_settings
@@ -1110,22 +1117,31 @@ async def job_email_clean_nightly() -> dict:
         except Exception:
             return default
 
-    max_batches    = max(1, min(_get_int("email_clean_max_batches_per_night", 4), 50))
-    batch_size     = max(1, min(_get_int("email_clean_batch_size_emails", 25_000), 250_000))
+    daily_cap      = max(1, _get_int("email_clean_daily_cap", EMAIL_CLEAN_DAILY_CAP_DEFAULT))
+    batch_size     = max(1, min(_get_int("email_clean_batch_size_emails", 25_000), 250_000, daily_cap))
+    # Default enough batches to reach the daily cap (50k / 25k = 2); admin_settings may still override.
+    default_batches = max(1, -(-daily_cap // batch_size))
+    max_batches    = max(1, min(_get_int("email_clean_max_batches_per_night", default_batches), 50))
     reval_enabled  = _get_bool("email_revalidation_enabled", True)
     reval_min_days = _get_int("email_revalidation_min_age_days", 90)
 
     logger.info(
         f"[{job_name}] V2 starting — max_batches={max_batches}, batch_size={batch_size}, "
+        f"daily_cap={daily_cap}, "
         f"reval_enabled={reval_enabled}, reval_min_days={reval_min_days}"
     )
 
     submitted_batches: list[dict] = []
     selector_total_returned = 0
     submit_exception_count = 0
+    submitted_so_far = 0
     for i in range(max_batches):
-        logger.info(f"[{job_name}] iteration={i} requesting batch_size={batch_size}")
-        new_leads = ec_select_uncleaned_leads(db, batch_size)
+        iter_size = min(batch_size, daily_cap - submitted_so_far)
+        if iter_size <= 0:
+            logger.info(f"[{job_name}] daily_cap={daily_cap} reached — stopping")
+            break
+        logger.info(f"[{job_name}] iteration={i} requesting batch_size={iter_size}")
+        new_leads = ec_select_uncleaned_leads(db, iter_size)
         logger.info(
             f"[{job_name}] iteration={i} new_leads={len(new_leads)}, "
             f"first_3_ids={[l.get('id') for l in new_leads[:3]]}"
@@ -1134,7 +1150,7 @@ async def job_email_clean_nightly() -> dict:
         # new_leads keep priority (gathered first); reval fills leftover slots only.
         reval_leads: list[dict] = []
         if reval_enabled:
-            remaining = batch_size - len(new_leads)
+            remaining = iter_size - len(new_leads)
             if remaining > 0:
                 # KJLE_SCHEDULER_FIX (2026-11-19): this specific query was hitting
                 # 57014 nightly on the 1.26M-row leads table under the 30s
@@ -1165,6 +1181,8 @@ async def job_email_clean_nightly() -> dict:
             f"of max {TRUELIST_CHUNK} (total_leads={len(leads)})"
         )
         for ci, chunk in enumerate(lead_chunks):
+            if ci > 0 or submitted_batches:
+                await asyncio.sleep(EMAIL_CLEAN_SUBMIT_MIN_INTERVAL_S)  # Truelist <=1 req/sec
             try:
                 r = await ec_submit_batch(
                     db, api_key, chunk,
@@ -1174,6 +1192,7 @@ async def job_email_clean_nightly() -> dict:
                 r["index"] = i
                 r["chunk"] = ci
                 submitted_batches.append(r)
+                submitted_so_far += int(r.get("submitted") or 0)
                 logger.info(
                     f"[{job_name}] Batch {i+1}/{max_batches} chunk {ci+1}/{len(lead_chunks)}: "
                     f"submitted={r.get('submitted')}, batch_id={r.get('batch_id')}"
