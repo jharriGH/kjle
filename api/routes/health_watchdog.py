@@ -272,6 +272,48 @@ def compute_health() -> dict:
             },
         ])
 
+    # Per-BATCH pipeline integrity (scripts/pipeline_integrity.py -> pipeline_integrity_runs).
+    # Catches a whole-pipeline stall for a source_file even when every job is individually alive.
+    integrity_stalled: list = []
+    try:
+        run = (
+            db.table("pipeline_integrity_runs")
+            .select("ran_at, batches, stalled_count")
+            .order("ran_at", desc=True)
+            .limit(1)
+            .execute()
+            .data or []
+        )
+        if not run:
+            ic, idet, iran = "red", "pipeline integrity check has never run", None
+        else:
+            iran  = run[0].get("ran_at")
+            age_h = _hours_ago(_parse_ts(iran))
+            n_st  = int(run[0].get("stalled_count") or 0)
+            if age_h is not None and age_h > 30:
+                ic, idet = "red", f"integrity check stale: last run {age_h:.1f}h ago (max 30h)"
+            elif n_st > 0:
+                ic, idet = "red", f"{n_st} batch(es) STALLED of {run[0].get('batches')} (see KJLE PIPELINE INTEGRITY ALERT)"
+            else:
+                ic, idet = "green", f"ok (0 stalled of {run[0].get('batches')} batches, {age_h:.1f}h ago)"
+        if run and int(run[0].get("stalled_count") or 0) > 0:
+            integrity_stalled = (
+                db.table("pipeline_batch_progress")
+                .select("source_file, stuck_stage, stuck_rows, stuck_age_h")
+                .eq("stalled", True)
+                .order("stuck_rows", desc=True)
+                .limit(15)
+                .execute()
+                .data or []
+            )
+    except Exception as e:
+        logger.warning(f"[watchdog] pipeline integrity read failed: {e}")
+        ic, idet, iran = "unknown", "integrity data unavailable", None
+    items.append({
+        "name": "pipeline_integrity", "label": "Pipeline Integrity (per-batch)",
+        "color": ic, "last_ran": iran, "last_status": None, "detail": idet,
+    })
+
     # "unknown" items are intentionally excluded from both counts — they must not
     # contribute to red or flip overall. overall is derived from jobs only when
     # stages_unavailable, because all stage items will be "unknown" in that case.
@@ -285,6 +327,7 @@ def compute_health() -> dict:
         "yellow_count":     yellow_count,
         "stages_available": not stages_unavailable,
         "items":            items,
+        "integrity_stalled": integrity_stalled,
         "stage_numbers": {
             "backlog_unenriched": backlog,
             "backlog_uncleaned":  uc,
@@ -310,6 +353,44 @@ async def health_overview():
     """Live pipeline status panel feed. Public. No secrets in payload."""
     return compute_health()
 
+
+
+def _integrity_digest_section(stalled: list) -> str:
+    if not stalled:
+        return "\nPipeline Integrity (per batch): GREEN - no stalled batches\n"
+    lines = "\n".join(
+        f"  - {r['source_file']}: stuck at {r['stuck_stage']}, {r['stuck_rows']} rows, oldest {float(r['stuck_age_h'] or 0):.0f}h"
+        for r in stalled
+    )
+    return f"\nPipeline Integrity (per batch): RED - STALLED batches (top {len(stalled)}):\n{lines}\n"
+
+
+def _provider_niche_digest_section(db) -> str:
+    """Compact provider x niche running total from provider_niche_summary (nightly refresh)."""
+    try:
+        rows = (
+            db.table("provider_niche_summary")
+            .select("vertical,total,contact_forms,google_workspace,office365,self_hosted,gmail_consumer,personal_other,unknown_other,refreshed_at")
+            .order("total", desc=True)
+            .execute()
+            .data or []
+        )
+    except Exception as e:
+        logger.warning(f"[watchdog] provider_niche_summary read failed: {e}")
+        return "\nProvider x Niche: unavailable\n"
+    if not rows:
+        return "\nProvider x Niche: no data yet\n"
+    keys = ("total", "contact_forms", "google_workspace", "office365", "self_hosted",
+            "gmail_consumer", "personal_other", "unknown_other")
+    tot = {k: sum(int(r.get(k) or 0) for r in rows) for k in keys}
+    hdr = f"{'vertical':<26}{'total':>8}{'form':>8}{'gws':>8}{'o365':>8}{'self':>8}{'gmail':>8}{'pers':>7}{'unk':>8}"
+    def fmt(name, r):
+        return (f"{name[:25]:<26}{int(r['total']):>8}{int(r['contact_forms']):>8}{int(r['google_workspace']):>8}"
+                f"{int(r['office365']):>8}{int(r['self_hosted']):>8}{int(r['gmail_consumer']):>8}"
+                f"{int(r['personal_other']):>7}{int(r['unknown_other']):>8}")
+    body = "\n".join(fmt(r["vertical"], r) for r in rows)
+    return (f"\nProvider x Niche (active leads, refreshed {str(rows[0].get('refreshed_at'))[:16]} UTC):\n"
+            f"{hdr}\n{body}\n{fmt('ALL', tot)}\n")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Core watchdog logic — called by the POST endpoint and the scheduler jobs
@@ -393,6 +474,8 @@ async def run_watchdog(digest: bool = False) -> dict:
             f"  backlog_uncleaned  : {stage_n['backlog_uncleaned']}\n"
             f"  pending_batch      : {stage_n['pending_batch']}\n"
             f"  send_ready         : {stage_n['send_ready']}\n"
+            + _integrity_digest_section(result.get("integrity_stalled") or [])
+            + _provider_niche_digest_section(db)
         )
         res = await send_email(
             to=ALERT_RECIPIENT,
