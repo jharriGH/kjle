@@ -35,7 +35,10 @@ def verify_api_key(x_api_key: str = Header(...)):
 CONTACTS_READ_SCOPE = "contacts:read"
 
 
-def verify_contacts_read_key(x_api_key: str, db) -> str:
+CONTACTS_WRITE_SCOPE = "contacts:write"
+
+
+def verify_contacts_read_key(x_api_key: str, db, required_scope: str = CONTACTS_READ_SCOPE) -> str:
     """Master key, OR an active consumer key (api_keys table, hashed) whose scope
     explicitly includes 'contacts:read'. Least privilege: a consumer key never
     gets contacts access just because it has generic 'read' -- the scope must be
@@ -53,7 +56,7 @@ def verify_contacts_read_key(x_api_key: str, db) -> str:
     except Exception as exc:
         _logger.warning("contacts read-key lookup failed: %s", exc)
         raise HTTPException(status_code=401, detail="Invalid API key")
-    if not rows or not rows[0].get("is_active") or CONTACTS_READ_SCOPE not in (rows[0].get("scope") or []):
+    if not rows or not rows[0].get("is_active") or required_scope not in (rows[0].get("scope") or []):
         raise HTTPException(status_code=401, detail="Invalid API key")
     try:
         db.table("api_keys").update(

@@ -757,7 +757,11 @@ async def provider_breakdown(
 
 @router.post("/leads/mark-contacted")
 async def mark_contacted(payload: MarkContactedRequest, x_api_key: str = Header(...)):
-    verify_api_key(x_api_key)
+    # Master key, OR an active api_keys consumer key with scope contacts:write
+    # (ContactEnginez never needs the master key).
+    from .contacts import CONTACTS_WRITE_SCOPE, verify_contacts_read_key
+    from ..database import get_db
+    verify_contacts_read_key(x_api_key, get_db(), required_scope=CONTACTS_WRITE_SCOPE)
     supabase = get_supabase()
 
     # Normalize single-item or batch
