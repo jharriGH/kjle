@@ -40,7 +40,7 @@ CSV_COLUMNS = [
     "segment_label",
     "enrichment_stage",
     "google_stars",
-    "yelp_rating",
+    "yelp_stars",
     "outscraper_rating",
     "has_schema_markup",
     "fit_demoenginez",
