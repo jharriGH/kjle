@@ -22,7 +22,9 @@ Token sources: `x-api-key: <key>` or `Authorization: Bearer <key>`.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
+import re
 import os
 import queue
 import threading
@@ -32,6 +34,7 @@ from typing import Any, Optional
 
 from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +55,7 @@ def _mode(name: str, default: str = "log") -> str:
 
 def _master_tokens() -> set[str]:
     out = set()
-    for n in ("API_SECRET_KEY", "OUTREACH_API_KEY"):
+    for n in ("API_SECRET_KEY", "OUTREACH_API_KEY", "API_SECRET_KEY_NEXT"):
         v = os.environ.get(n)
         if v:
             out.add(v)
@@ -60,6 +63,84 @@ def _master_tokens() -> set[str]:
     if not os.environ.get("API_SECRET_KEY"):
         out.add("kjle-prod-2026-secret")
     return out
+
+
+def _next_key() -> str:
+    """Dual-key window: API_SECRET_KEY_NEXT (inert when unset/empty)."""
+    return (os.environ.get("API_SECRET_KEY_NEXT") or "").strip()
+
+
+def _is_next(token: Optional[str]) -> bool:
+    n = _next_key()
+    return bool(n and token and hmac.compare_digest(token.encode(), n.encode()))
+
+
+def _current_master() -> str:
+    return os.environ.get("API_SECRET_KEY") or "kjle-prod-2026-secret"
+
+
+def _current_bearer_master() -> str:
+    return os.environ.get("OUTREACH_API_KEY") or _current_master()
+
+
+def _alias_next_headers(scope) -> Optional[str]:
+    """If the request carries API_SECRET_KEY_NEXT (x-api-key or Bearer), rewrite the
+    header IN PLACE to the current master value so EVERY existing master-auth path
+    (route modules compare against API_SECRET_KEY) accepts the new key too.
+    Returns the original NEXT token if rewritten, else None. No-op when NEXT unset."""
+    if not _next_key():
+        return None
+    out, hit = [], None
+    for k, v in scope.get("headers") or []:
+        if k == b"x-api-key":
+            tok = v.decode("latin-1").strip()
+            if _is_next(tok):
+                hit = tok
+                v = _current_master().encode("latin-1")
+        elif k == b"authorization":
+            raw = v.decode("latin-1")
+            if raw.lower().startswith("bearer "):
+                tok = raw[7:].strip()
+                if _is_next(tok):
+                    hit = tok
+                    v = ("Bearer " + _current_bearer_master()).encode("latin-1")
+        out.append((k, v))
+    if hit:
+        scope["headers"] = out
+    return hit
+
+
+# Endpoints that were public and spend money / mutate config / expose ops data.
+# (method regex or None, path regex). Gate = master or admin scope.
+_LOCK_PREFIX = "/kjle/v1"
+_LOCK_RULES = [
+    (None, r"/admin/settings(/.*)?"),
+    (None, r"/ava-router(/.*)?"),
+    (None, r"/costs(/.*)?"),
+    (None, r"/integrations(/.*)?"),
+    ("POST|PUT|PATCH|DELETE", r"/enrichment/.*"),
+    (None, r"/scheduler/run/.*"),
+    (None, r"/webhooks/(register|list|fire/.*|test/.*|[^/]+)"),
+    (None, r"/push/.*"),
+    (None, r"/csv/.*"),
+    (None, r"/commander/chat"),
+    (None, r"/website-audit/batch(-free)?"),
+    (None, r"/export/log"),
+    (None, r"/campaigns/performance(/.*)?"),
+]
+# Intentionally NOT locked: external Truelist callback.
+_LOCK_EXEMPT = {f"{_LOCK_PREFIX}/webhooks/truelist/batch-complete"}
+_LOCK_RE = [(re.compile(m) if m else None, re.compile("^" + re.escape(_LOCK_PREFIX) + p + "$")) for m, p in _LOCK_RULES]
+
+
+def is_locked(method: str, path: str) -> bool:
+    path = path.rstrip("/") or "/"
+    if path in _LOCK_EXEMPT:
+        return False
+    for m, pr in _LOCK_RE:
+        if pr.match(path) and (m is None or m.fullmatch(method.upper())):
+            return True
+    return False
 
 
 def extract_token(request: Request) -> Optional[str]:
@@ -214,9 +295,36 @@ class KeyUsageMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope.get("path", "").startswith("/kjle/v1"):
             return await self.app(scope, receive, send)
-        if os.environ.get("KJLE_KEY_TRACKING", "on").lower() == "off":
-            return await self.app(scope, receive, send)
+        # Dual-key window: alias NEXT -> current master before any route auth runs.
+        next_tok = _alias_next_headers(scope)
+        tracking = os.environ.get("KJLE_KEY_TRACKING", "on").lower() != "off"
         status_holder = {"s": None}
+        NEXT_INFO = {"id": None, "prefix": "master_next", "label": "master", "scope": {"*"}, "master": True}
+
+        # Lock still-public admin/spend routes (flag KJLE_REQUIRE_READ_KEY; log by default).
+        lock_mode = _mode("KJLE_REQUIRE_READ_KEY")
+        if lock_mode != "off" and is_locked(scope.get("method", "GET"), scope.get("path", "")):
+            try:
+                req = Request(scope)
+                token = next_tok or extract_token(req)
+                info = None
+                if token:
+                    info = NEXT_INFO if next_tok else await run_in_threadpool(resolve_key, token)
+                ok = bool(info and (info.get("master") or (info["scope"] & ADMIN_SCOPES)))
+                if not ok:
+                    r = scope.get("path", "")
+                    kind = "locked_anonymous" if not token else ("locked_bad_key" if not info else "locked_would_deny")
+                    if lock_mode == "enforce":
+                        code = 401 if not info else 403
+                        record(req, "denied", info, r, status=code, required="admin|master", detail=kind)
+                        resp = JSONResponse({"detail": "Master/admin API key required"}, status_code=code)
+                        return await resp(scope, receive, send)
+                    record(req, kind, info, r, required="admin|master", detail="lock log-mode")
+            except Exception:
+                pass
+
+        if not tracking:
+            return await self.app(scope, receive, send)
 
         async def _send(message):
             if message["type"] == "http.response.start":
@@ -228,14 +336,16 @@ class KeyUsageMiddleware:
         finally:
             try:
                 req = Request(scope)
-                token = extract_token(req)
+                token = next_tok or extract_token(req)
                 if token:
-                    h = _hash(token)
-                    hit = _cache.get(h)
-                    if token in _master_tokens() or (hit and hit[0] > time.monotonic()):
-                        info = resolve_key(token)
+                    if next_tok:
+                        info = NEXT_INFO
                     else:
-                        info = await run_in_threadpool(resolve_key, token)
+                        hit = _cache.get(_hash(token))
+                        if token in _master_tokens() or (hit and hit[0] > time.monotonic()):
+                            info = resolve_key(token)
+                        else:
+                            info = await run_in_threadpool(resolve_key, token)
                     r = scope.get("route")
                     route = getattr(r, "path", None) or scope.get("path", "")
                     if info:
