@@ -143,6 +143,59 @@ def is_locked(method: str, path: str) -> bool:
     return False
 
 
+# ── lf_ops: Access-fronted Lead Finder admin key ─────────────────────────────
+# A key with scope "lf_ops" is treated as master ONLY for this explicit
+# (method, path) allowlist (the Lead Finder admin/ops routes, derived from the
+# kjle-empire-hub source). Everything else with an lf_ops key -> 403.
+LF_OPS_SCOPE = "lf_ops"
+_LF = _LOCK_PREFIX
+_LF_OPS_RULES = [
+    ("GET|POST", r"/auth/keys"),
+    ("DELETE", r"/auth/keys/[^/]+"),
+    ("POST", r"/auth/keys/[^/]+/rotate"),
+    ("GET|POST", r"/admin/settings"),
+    ("GET", r"/scheduler/[^/]+"),
+    ("POST", r"/scheduler/run/[^/]+"),
+    ("GET|POST", r"/budget/(summary|guardrails)"),
+    ("DELETE", r"/budget/guardrails/[^/]+"),
+    ("GET|POST", r"/push/.+"),
+    ("GET", r"/integrations"),
+    ("POST", r"/integrations/[^/]+/test"),
+    ("POST", r"/export/reachinbox"),
+    ("POST", r"/leads/[^/]+/(dnc|reclassify)"),
+    ("GET", r"/leads/stats"),
+    ("GET|POST", r"/segments/saved"),
+    ("GET|POST", r"/scrape/(start|jobs)"),
+    ("GET", r"/scrape/jobs/[^/]+"),
+    ("GET|POST", r"/ingest/localscraper/.+"),
+    ("GET|POST", r"/enrichment/.+"),
+    ("GET|POST|PUT|DELETE", r"/ava-router/.+"),
+    ("GET", r"/csv/imports"),
+]
+_LF_OPS_RE = [(re.compile(m), re.compile("^" + re.escape(_LF) + p + "$")) for m, p in _LF_OPS_RULES]
+
+
+def lf_ops_allowed(method: str, path: str) -> bool:
+    path = path.rstrip("/") or "/"
+    return any(m.fullmatch(method.upper()) and pr.match(path) for m, pr in _LF_OPS_RE)
+
+
+def _has_lf_ops(info: Optional[dict]) -> bool:
+    return bool(info and not info.get("master") and LF_OPS_SCOPE in (info.get("scope") or set()))
+
+
+def _alias_to_master_headers(scope) -> None:
+    """Rewrite x-api-key / Bearer to the current master so route-level master auth passes."""
+    out = []
+    for k, v in scope.get("headers") or []:
+        if k == b"x-api-key":
+            v = _current_master().encode("latin-1")
+        elif k == b"authorization" and v.decode("latin-1").lower().startswith("bearer "):
+            v = ("Bearer " + _current_bearer_master()).encode("latin-1")
+        out.append((k, v))
+    scope["headers"] = out
+
+
 def extract_token(request: Request) -> Optional[str]:
     t = request.headers.get("x-api-key")
     if t:
@@ -301,6 +354,26 @@ class KeyUsageMiddleware:
         status_holder = {"s": None}
         NEXT_INFO = {"id": None, "prefix": "master_next", "label": "master", "scope": {"*"}, "master": True}
 
+        # lf_ops: explicit method+path allowlist -> master; anything else -> 403.
+        lf_info = None
+        if not next_tok:
+            try:
+                _req = Request(scope)
+                _tok = extract_token(_req)
+                _info = await run_in_threadpool(resolve_key, _tok) if _tok else None
+                if _has_lf_ops(_info):
+                    _route = scope.get("path", "")
+                    if lf_ops_allowed(scope.get("method", "GET"), _route):
+                        lf_info = dict(_info, prefix="lf_ops")
+                        _alias_to_master_headers(scope)
+                    else:
+                        record(_req, "denied", dict(_info, prefix="lf_ops"), _route, status=403,
+                               required="lf_ops allowlist", detail="lf_ops route not allowlisted")
+                        resp = JSONResponse({"detail": "lf_ops key not permitted on this route"}, status_code=403)
+                        return await resp(scope, receive, send)
+            except Exception:
+                pass
+
         # Lock still-public admin/spend routes (flag KJLE_REQUIRE_READ_KEY; log by default).
         lock_mode = _mode("KJLE_REQUIRE_READ_KEY")
         if lock_mode != "off" and is_locked(scope.get("method", "GET"), scope.get("path", "")):
@@ -338,7 +411,9 @@ class KeyUsageMiddleware:
                 req = Request(scope)
                 token = next_tok or extract_token(req)
                 if token:
-                    if next_tok:
+                    if lf_info:
+                        info = lf_info
+                    elif next_tok:
                         info = NEXT_INFO
                     else:
                         hit = _cache.get(_hash(token))
