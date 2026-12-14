@@ -13,7 +13,7 @@ test("classify blocked/admin", () => {
     assert.equal(classify(m, p), "blocked", `${m} ${p}`);
 });
 test("classify writes", () => {
-  assert.equal(classify("POST", "/dnc"), "write");
+  assert.equal(classify("POST", "/dnc"), "blocked");
   assert.equal(classify("PATCH", "/leads/42"), "write");
 });
 test("origins", () => {
@@ -36,7 +36,7 @@ test("strips browser key/auth and injects read key", async () => {
 test("write uses write key; blocked 403; bad origin 403", async () => {
   let seen;
   globalThis.fetch = async (u, init) => { seen = init.headers; return new Response("{}"); };
-  await worker.fetch(new Request("https://p.test/kjle/v1/dnc", { method: "POST", body: "{}", headers: { "content-type": "application/json" } }), env);
+  await worker.fetch(new Request("https://p.test/kjle/v1/leads/42", { method: "PATCH", body: "{}", headers: { "content-type": "application/json" } }), env);
   assert.equal(seen.get("x-api-key"), "WRITE");
   const b = await worker.fetch(new Request("https://p.test/kjle/v1/auth/keys"), env);
   assert.equal(b.status, 403);

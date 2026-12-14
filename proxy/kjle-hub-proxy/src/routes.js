@@ -15,9 +15,9 @@ const READ_GET = [
   /^\/pipeline\/status$/,
 ];
 
-// Writes accepted by a scoped (non-admin, non-master) key on kjle-api today.
+// Writes accepted by a scoped (non-admin, non-master) key on kjle-api today (verified live 2026-12-14).
+// NOTE: /dnc/* writes are master-only at kjle-api (_dnc_auth) so the dnc:write scope cannot be used yet.
 const WRITE_SCOPED = [
-  ["POST", /^\/dnc$/],                       // write | dnc:write
   ["PATCH", /^\/leads\/(?!(?:stats)$)[^/]+$/], // write
 ];
 

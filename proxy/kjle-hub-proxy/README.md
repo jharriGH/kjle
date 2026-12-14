@@ -4,7 +4,7 @@ Server-side proxy between the Lead Finder (browser) and kjle-api. The browser ne
 
 - Forwards `/kjle/v1/*` to `UPSTREAM` (https://kjle-api.onrender.com).
 - Strips every browser header (x-api-key, Authorization, cookies); injects `LEAD_FINDER_READ_KEY` for allow-listed GETs
-  and `LEAD_FINDER_WRITE_KEY` (scopes write, dnc:write, contacts:write; NOT admin) for `POST /dnc` and `PATCH /leads/{id}`.
+  and `LEAD_FINDER_WRITE_KEY` (scopes write, dnc:write, contacts:write; NOT admin) for `PATCH /leads/{id}` (the only write a scoped key can reach today).
 - Default-deny: everything else (all master/admin routes) returns 403. See `src/routes.js` (`BLOCKED_KNOWN`).
 - Fails closed: requires a valid Cloudflare Access JWT (`ACCESS_TEAM_DOMAIN` + `ACCESS_AUD`); `DEV_ALLOW_NO_ACCESS=true` is for local tests only.
 - CORS: exact origins in `ALLOWED_ORIGINS`, credentials allowed.
