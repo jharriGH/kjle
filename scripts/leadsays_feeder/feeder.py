@@ -6,7 +6,7 @@ them to the KLE ingest API in paced chunks.
 Run:  python3 -I /opt/kjle/scripts/leadsays_feeder/feeder.py [--status] [--dry-run]
 
 Credentials: Brain vault only (kjle/LEADSAYS_USER, kjle/LEADSAYS_PASS,
-kjle/API_SECRET_KEY). Nothing secret is ever logged.
+kjle/API_SECRET_KEY_NEXT). Nothing secret is ever logged.
 
 Kill switch (any one pauses the feeder, which exits 0 immediately):
   - env LEADSAYS_FEEDER_PAUSED=1
@@ -294,7 +294,7 @@ def main():
         log("another run in progress - exiting")
         return
     dry = "--dry-run" in sys.argv
-    api_key = vault("API_SECRET_KEY")
+    api_key = vault("API_SECRET_KEY_NEXT")  # new master (rotation 2026-12)
     # 1. upload anything already downloaded first (drain before fetching more)
     if not dry and upload_files(m, api_key) == "paused":
         return

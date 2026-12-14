@@ -21,10 +21,37 @@ const WRITE_SCOPED = [
   ["PATCH", /^\/leads\/(?!(?:stats)$)[^/]+$/], // write
 ];
 
+// Lead Finder admin/ops routes (kjle-api treats an lf_ops key as master ONLY for exactly these).
+// MUST mirror api/lib/key_gate.py _LF_OPS_RULES. The ops key is injected only after Access JWT validation.
+const OPS = [
+  ["GET|POST", /^\/auth\/keys$/],
+  ["DELETE", /^\/auth\/keys\/[^/]+$/],
+  ["POST", /^\/auth\/keys\/[^/]+\/rotate$/],
+  ["GET|POST", /^\/admin\/settings$/],
+  ["GET", /^\/scheduler\/[^/]+$/],
+  ["POST", /^\/scheduler\/run\/[^/]+$/],
+  ["GET|POST", /^\/budget\/(?:summary|guardrails)$/],
+  ["DELETE", /^\/budget\/guardrails\/[^/]+$/],
+  ["GET|POST", /^\/push\/.+$/],
+  ["GET", /^\/integrations$/],
+  ["POST", /^\/integrations\/[^/]+\/test$/],
+  ["POST", /^\/export\/reachinbox$/],
+  ["POST", /^\/leads\/[^/]+\/(?:dnc|reclassify)$/],
+  ["GET", /^\/leads\/stats$/],
+  ["GET|POST", /^\/segments\/saved$/],
+  ["GET|POST", /^\/scrape\/(?:start|jobs)$/],
+  ["GET", /^\/scrape\/jobs\/[^/]+$/],
+  ["GET|POST", /^\/ingest\/localscraper\/.+$/],
+  ["GET|POST", /^\/enrichment\/.+$/],
+  ["GET|POST|PUT|DELETE", /^\/ava-router\/.+$/],
+  ["GET", /^\/csv\/imports$/],
+].map(([m, r]) => [new Set(m.split("|")), r]);
+
 export function classify(method, path) {
   const m = method.toUpperCase();
   if ((m === "GET" || m === "HEAD") && READ_GET.some((r) => r.test(path))) return "read";
   if (WRITE_SCOPED.some(([mm, r]) => mm === m && r.test(path))) return "write";
+  if (OPS.some(([ms, r]) => ms.has(m) && r.test(path))) return "ops";
   return "blocked";
 }
 

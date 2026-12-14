@@ -1,5 +1,6 @@
 // kjle-hub-proxy: Cloudflare Worker in front of kjle-api for the Lead Finder.
 // - Requires a valid Cloudflare Access JWT (fail-closed) unless DEV_ALLOW_NO_ACCESS=true (local tests only).
+// - lf_ops (admin) routes: ops key injected only after the Access JWT passed (gate above is fail-closed).
 // - Strips ANY browser-supplied x-api-key / Authorization, injects the right scoped key server-side.
 // - CORS only for exact allowed origins. Default-deny route table (see routes.js).
 import { classify, relPath, originAllowed } from "./routes.js";
@@ -36,7 +37,7 @@ function cors(req, env, extra = {}) {
   if (originAllowed(o, env.ALLOWED_ORIGINS)) {
     h["Access-Control-Allow-Origin"] = o;
     h["Access-Control-Allow-Credentials"] = "true";
-    h["Access-Control-Allow-Methods"] = "GET,POST,PATCH,OPTIONS";
+    h["Access-Control-Allow-Methods"] = "GET,POST,PATCH,PUT,DELETE,OPTIONS";
     h["Access-Control-Allow-Headers"] = "Content-Type";
     h["Access-Control-Max-Age"] = "600";
   }
@@ -72,7 +73,7 @@ export default {
     if (cls === "blocked") {
       return json(req, env, 403, { detail: "route not available through the Lead Finder proxy", route: rel });
     }
-    const key = cls === "read" ? env.LEAD_FINDER_READ_KEY : env.LEAD_FINDER_WRITE_KEY;
+    const key = cls === "read" ? env.LEAD_FINDER_READ_KEY : cls === "write" ? env.LEAD_FINDER_WRITE_KEY : env.LEAD_FINDER_OPS_KEY;
     if (!key) return json(req, env, 503, { detail: "proxy key not configured" });
 
     // Rebuild headers from scratch: nothing from the browser (cookies, auth, api keys) is forwarded.

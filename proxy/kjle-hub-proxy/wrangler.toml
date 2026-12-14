@@ -10,7 +10,7 @@ workers_dev = true
 [vars]
 UPSTREAM = "https://kjle-api.onrender.com"
 # Comma-separated EXACT origins. Add the Lovable preview origin here once known.
-ALLOWED_ORIGINS = "https://kjleadzempire.com,https://www.kjleadzempire.com"
+ALLOWED_ORIGINS = "https://kjleadzempire.com,https://www.kjleadzempire.com,https://id-preview-0b10d118--a01b29f4-30a7-4e38-a91a-b4873fe1e199.lovable.app,https://a01b29f4-30a7-4e38-a91a-b4873fe1e199.lovableproject.com"
 # Cloudflare Access (set after the Access app exists): team domain + application AUD tag.
 ACCESS_TEAM_DOMAIN = ""   # e.g. <team>.cloudflareaccess.com
 ACCESS_AUD = ""
@@ -18,3 +18,4 @@ ACCESS_AUD = ""
 # Secrets (wrangler secret put ...; never commit):
 #   LEAD_FINDER_READ_KEY   <- vault kjle/LEAD_FINDER_READ_KEY   (scopes read, contacts:read)
 #   LEAD_FINDER_WRITE_KEY  <- vault kjle/LEAD_FINDER_WRITE_KEY  (scopes write, dnc:write, contacts:write)
+#   LEAD_FINDER_OPS_KEY    <- vault kjle/LEAD_FINDER_OPS_KEY    (scope lf_ops; master only on the admin allowlist)

@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -43,10 +44,31 @@ _PMTA_BLOCKED_DOMAINS: frozenset[str] = frozenset({
 })
 
 KJLE_BASE    = "https://kjle-api.onrender.com"
-KJLE_API_KEY = "kjle-prod-2026-secret"
+
+
+def _secret(env_name: str, vault_project: str, vault_key: str) -> str:
+    """env var first; else Brain vault (needs BRAIN_KEY env). No secret lives in this file."""
+    v = os.environ.get(env_name, "").strip()
+    if v:
+        return v
+    bk = os.environ.get("BRAIN_KEY", "").strip()
+    if not bk:
+        return ""
+    try:
+        rq = urllib.request.Request(
+            f"https://jim-brain-production.up.railway.app/vault/{vault_project}/{vault_key}/reveal",
+            headers={"x-brain-key": bk})
+        with urllib.request.urlopen(rq, timeout=20) as r:
+            return (json.load(r).get("value") or "").strip()
+    except Exception:
+        return ""
+
+
+# New master (dual-key window, rotation 2026-12). Vault kjle/API_SECRET_KEY_NEXT.
+KJLE_API_KEY = _secret("KJLE_API_KEY", "kjle", "API_SECRET_KEY_NEXT")
 
 BRAIN_BASE = "https://jim-brain-production.up.railway.app"
-BRAIN_KEY  = "jim-brain-kje-2026-kingjames"
+BRAIN_KEY  = os.environ.get("BRAIN_KEY", "")
 
 DAY1_VOLUME            = 25
 DAILY_MULTIPLIER       = 1.4
