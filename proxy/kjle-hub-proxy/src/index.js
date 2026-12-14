@@ -44,6 +44,17 @@ function cors(req, env, extra = {}) {
   return h;
 }
 
+// Open-redirect guard: parse and compare the EXACT origin (a prefix check would pass https://kjleadzempire.com.evil.com).
+export const DEFAULT_RETURN = "https://kjleadzempire.com/";
+export function safeReturn(to, allowedCsv) {
+  try {
+    const u = new URL(to);
+    if (u.username || u.password || !["https:", "http:"].includes(u.protocol)) return DEFAULT_RETURN;
+    if (originAllowed(u.origin, allowedCsv) && /^https:/.test(u.origin)) return u.href;
+  } catch {}
+  return DEFAULT_RETURN;
+}
+
 const json = (req, env, status, body) =>
   new Response(JSON.stringify(body), { status, headers: cors(req, env, { "Content-Type": "application/json" }) });
 
@@ -65,6 +76,12 @@ export default {
       if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || !tok || !(await verifyAccessJwt(tok, env))) {
         return json(req, env, 403, { detail: "Cloudflare Access login required" });
       }
+    }
+
+    // Login helpers (JWT already validated above, so only a logged-in owner reaches these).
+    if (req.method === "GET" && url.pathname === "/auth/status") return json(req, env, 200, { ok: true });
+    if (req.method === "GET" && url.pathname === "/auth/return") {
+      return new Response(null, { status: 302, headers: { Location: safeReturn(url.searchParams.get("to"), env.ALLOWED_ORIGINS), "Cache-Control": "no-store" } });
     }
 
     const rel = relPath(url.pathname);

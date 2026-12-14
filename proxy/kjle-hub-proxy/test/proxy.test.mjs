@@ -67,3 +67,39 @@ test("ops route fail-closed without Access JWT", async () => {
   assert.equal(r.status, 403);
   assert.equal(called, false);
 });
+
+const prod = { ...env, DEV_ALLOW_NO_ACCESS: "false", ACCESS_TEAM_DOMAIN: "t.example", ACCESS_AUD: "aud" };
+test("OPTIONS preflight: allowed origin gets exact-origin CORS without JWT; evil gets none", async () => {
+  const ok = await worker.fetch(new Request("https://p.test/kjle/v1/leads", { method: "OPTIONS", headers: { origin: "https://kjleadzempire.com", "access-control-request-method": "PATCH" } }), prod);
+  assert.equal(ok.status, 204);
+  assert.equal(ok.headers.get("access-control-allow-origin"), "https://kjleadzempire.com");
+  assert.equal(ok.headers.get("access-control-allow-credentials"), "true");
+  assert.match(ok.headers.get("access-control-allow-methods"), /PATCH/);
+  assert.equal(ok.headers.get("access-control-allow-headers"), "Content-Type");
+  assert.equal(ok.headers.get("vary"), "Origin");
+  const bad = await worker.fetch(new Request("https://p.test/kjle/v1/leads", { method: "OPTIONS", headers: { origin: "https://evil.example" } }), prod);
+  assert.equal(bad.headers.get("access-control-allow-origin"), null);
+  assert.equal(bad.headers.get("access-control-allow-credentials"), null);
+});
+test("non-OPTIONS and /auth/* fail closed without JWT", async () => {
+  for (const path of ["/kjle/v1/leads", "/auth/status", "/auth/return?to=https%3A%2F%2Fkjleadzempire.com%2F"]) {
+    const r = await worker.fetch(new Request("https://p.test" + path), prod);
+    assert.equal(r.status, 403, path);
+  }
+});
+test("/auth/status 200 ok with CORS when authed", async () => {
+  const r = await worker.fetch(new Request("https://p.test/auth/status", { headers: { origin: "https://kjleadzempire.com" } }), env);
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true });
+  assert.equal(r.headers.get("access-control-allow-origin"), "https://kjleadzempire.com");
+});
+test("/auth/return redirects only to allow-listed origins", async () => {
+  const go = async (to) => (await worker.fetch(new Request("https://p.test/auth/return" + (to === undefined ? "" : "?to=" + encodeURIComponent(to))), env)).headers.get("location");
+  assert.equal(await go("https://kjleadzempire.com/leads?x=1#h"), "https://kjleadzempire.com/leads?x=1#h");
+  assert.equal(await go("https://kjleadzempire.com"), "https://kjleadzempire.com/");
+  for (const evil of ["https://evil.example/", "https://kjleadzempire.com.evil.example/", "https://kjleadzempire.com@evil.example/", "//evil.example", "javascript:alert(1)", "http://kjleadzempire.com/", "https://user:pw@kjleadzempire.com/", "not a url"])
+    assert.equal(await go(evil), "https://kjleadzempire.com/", evil);
+  assert.equal(await go(undefined), "https://kjleadzempire.com/");
+  const st = (await worker.fetch(new Request("https://p.test/auth/return?to=https%3A%2F%2Fkjleadzempire.com%2F"), env)).status;
+  assert.equal(st, 302);
+});
