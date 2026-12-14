@@ -79,6 +79,7 @@ def _outreach_auth(
     return x_kje_service
 
 
+from ..lib.key_gate import require_read_key, require_scope
 router = APIRouter()
 
 
@@ -341,7 +342,7 @@ def _apply_filters(q, filters: Optional[LeadFilters], exclude_dnc: bool,
 
 # ── 1. POST /outreach/leads/search ───────────────────────────────────────────
 
-@router.post("/outreach/leads/search", dependencies=[Depends(_outreach_auth)])
+@router.post("/outreach/leads/search", dependencies=[Depends(_outreach_auth), Depends(require_read_key)])
 async def outreach_leads_search(req: LeadSearchRequest):
     """
     Search leads with filters. Returns leads[] with tz (IANA), business_key,
@@ -378,7 +379,7 @@ async def outreach_leads_search(req: LeadSearchRequest):
 
 # ── 2. POST /outreach/leads/count ────────────────────────────────────────────
 
-@router.post("/outreach/leads/count", dependencies=[Depends(_outreach_auth)])
+@router.post("/outreach/leads/count", dependencies=[Depends(_outreach_auth), Depends(require_read_key)])
 async def outreach_leads_count(req: LeadCountRequest):
     """
     Count leads matching filters. Target <2s.
@@ -604,7 +605,7 @@ async def outreach_dnc_check(req: DncCheckRequest):
 
 # ── 4. POST /dnc  (new unified write) ────────────────────────────────────────
 
-@router.post("/dnc", status_code=201, dependencies=[Depends(_outreach_auth)])
+@router.post("/dnc", status_code=201, dependencies=[Depends(_outreach_auth), Depends(require_scope("write","dnc:write"))])
 async def outreach_dnc_write(
     req: DncWriteRequest,
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
@@ -719,7 +720,7 @@ async def outreach_dnc_write(
 
 # ── 5. POST /outreach/signals ─────────────────────────────────────────────────
 
-@router.post("/outreach/signals", dependencies=[Depends(_outreach_auth)])
+@router.post("/outreach/signals", dependencies=[Depends(_outreach_auth), Depends(require_scope("write","signals:write"))])
 async def outreach_signals(
     req: SignalsRequest,
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
@@ -848,7 +849,7 @@ async def tz_backfill_status():
     }
 
 
-@router.post("/outreach/admin/tz-backfill", dependencies=[Depends(_outreach_auth)])
+@router.post("/outreach/admin/tz-backfill", dependencies=[Depends(_outreach_auth), Depends(require_scope("admin"))])
 async def tz_backfill_trigger(chunk_size: int = 20_000):
     """Trigger one backfill chunk synchronously. Returns chunk stats."""
     chunk_size = max(1000, min(chunk_size, 50_000))

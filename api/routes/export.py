@@ -14,7 +14,7 @@ import re
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import Depends, APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -22,6 +22,7 @@ from ..database import get_db
 
 logger = logging.getLogger(__name__)
 
+from ..lib.key_gate import require_read_key
 router = APIRouter()
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -152,7 +153,7 @@ async def _write_export_log(
 # GET /export/csv
 # ─────────────────────────────────────────────────────────────────────────────
 
-@router.get("/export/csv")
+@router.get("/export/csv", dependencies=[Depends(require_read_key)])
 async def export_csv(
     segment_label: Optional[str] = Query(None, description="hot | warm | cold"),
     niche_slug: Optional[str] = Query(None),
@@ -211,7 +212,7 @@ async def export_csv(
 # GET /export/history
 # ─────────────────────────────────────────────────────────────────────────────
 
-@router.get("/export/history")
+@router.get("/export/history", dependencies=[Depends(require_read_key)])
 async def get_export_history(
     limit: int = Query(20, ge=1, le=200),
 ):

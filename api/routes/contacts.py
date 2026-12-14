@@ -16,12 +16,13 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi import Depends, APIRouter, Header, HTTPException, Query, Request
 from typing import List, Optional
 from ..database import get_db
 
 _logger = logging.getLogger(__name__)
 
+from ..lib.key_gate import require_read_key
 router = APIRouter()
 
 API_SECRET_KEY = os.environ.get("API_SECRET_KEY", "kjle-prod-2026-secret")
@@ -167,7 +168,7 @@ def _enrich_with_biz(contacts: list, db) -> list:
 
 
 # seniority-breakdown MUST be defined before any future /{contact_id} route
-@router.get("/contacts/seniority-breakdown")
+@router.get("/contacts/seniority-breakdown", dependencies=[Depends(require_read_key)])
 async def contacts_seniority_breakdown(
     niche_slug:          Optional[str]  = Query(None),
     email_provider:      Optional[str]  = Query(None),
@@ -213,7 +214,7 @@ async def contacts_seniority_breakdown(
     return breakdown
 
 
-@router.get("/contacts/category-breakdown")
+@router.get("/contacts/category-breakdown", dependencies=[Depends(require_read_key)])
 async def contacts_category_breakdown():
     """Cached email_status / email_trust / email_provider breakdowns across all
     contacts, plus an email_cleaned_at recent-count. Served entirely from
@@ -236,7 +237,7 @@ async def contacts_category_breakdown():
     }
 
 
-@router.get("/contacts")
+@router.get("/contacts", dependencies=[Depends(require_read_key)])
 async def list_contacts(
     niche_slug:          Optional[str]  = Query(None, description="Exact niche: hvac|solar|cleaning|landscaping|plumbing|roofing|pool|flooring|pest_control|general_contractor|realestate|electrical"),
     seniority:           Optional[str]  = Query(None, description="Single or comma-separated: owner|c_level|vp_director|manager|other"),

@@ -6,11 +6,12 @@ POST   /kjle/v1/segments           — create new segment
 DELETE /kjle/v1/segments/{id}      — delete segment
 GET    /kjle/v1/segments/{id}/leads — run segment, return matching leads
 """
-from fastapi import APIRouter, HTTPException
+from fastapi import Depends, APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
 from ..database import get_db
 
+from ..lib.key_gate import require_read_key
 router = APIRouter()
 
 
@@ -56,7 +57,7 @@ async def delete_segment(segment_id: str):
     return {"status": "deleted", "id": segment_id}
 
 
-@router.get("/segments/{segment_id}/leads")
+@router.get("/segments/{segment_id}/leads", dependencies=[Depends(require_read_key)])
 async def run_segment(
     segment_id: str,
     page: int = 1,

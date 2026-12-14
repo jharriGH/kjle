@@ -6,14 +6,15 @@ GET /kjle/v1/pain/by-niche       — avg pain + hot lead count per niche
 GET /kjle/v1/pain/hot-leads      — unenriched DemoEnginez-fit leads pain>=30
 GET /kjle/v1/pain/benchmarks     — full stats for a specific niche
 """
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import Depends, APIRouter, HTTPException, Query
 from typing import Optional
 from ..database import get_db
 
+from ..lib.key_gate import require_read_key
 router = APIRouter()
 
 
-@router.get("/pain/top")
+@router.get("/pain/top", dependencies=[Depends(require_read_key)])
 async def get_top_pain_leads(
     niche_slug: Optional[str] = Query(None),
     state:      Optional[str] = Query(None),
@@ -116,7 +117,7 @@ async def get_pain_by_niche(
     }
 
 
-@router.get("/pain/hot-leads")
+@router.get("/pain/hot-leads", dependencies=[Depends(require_read_key)])
 async def get_hot_leads(
     niche_slug: Optional[str] = Query(None),
     state:      Optional[str] = Query(None),

@@ -31,6 +31,7 @@ from .outreach_contract import (
 )
 
 logger = logging.getLogger(__name__)
+from ..lib.key_gate import require_read_key, require_scope
 router = APIRouter()
 
 _MAX_LEADS_PAGE = 100
@@ -70,7 +71,7 @@ def _decode_cursor(cursor: str) -> tuple[Optional[str], str]:
 
 # ── 1. GET /outreach/leads ───────────────────────────────────────────────────
 
-@router.get("/outreach/leads", dependencies=[Depends(_outreach_auth)])
+@router.get("/outreach/leads", dependencies=[Depends(_outreach_auth), Depends(require_read_key)])
 async def outreach_leads(
     niche: Optional[str] = Query(None, description="niche_slug, comma-separated"),
     category: Optional[str] = Query(None, description="substring match on category"),
@@ -255,7 +256,7 @@ class FindingsRequest(BaseModel):
         return v
 
 
-@router.post("/outreach/findings", dependencies=[Depends(_outreach_auth)])
+@router.post("/outreach/findings", dependencies=[Depends(_outreach_auth), Depends(require_scope("write","findings:write"))])
 async def outreach_findings(
     req: FindingsRequest,
     service: str = Depends(_outreach_auth),
@@ -329,7 +330,7 @@ async def outreach_findings(
 
 # ── 3. GET /outreach/signals, POST /outreach/signals/ack ─────────────────────
 
-@router.get("/outreach/signals", dependencies=[Depends(_outreach_auth)])
+@router.get("/outreach/signals", dependencies=[Depends(_outreach_auth), Depends(require_read_key)])
 async def outreach_signals_list(
     since: Optional[datetime] = Query(None, description="ISO-8601; detected_at >= since"),
     unconsumed: bool = Query(False),
@@ -386,7 +387,7 @@ class AckRequest(BaseModel):
         return v
 
 
-@router.post("/outreach/signals/ack", dependencies=[Depends(_outreach_auth)])
+@router.post("/outreach/signals/ack", dependencies=[Depends(_outreach_auth), Depends(require_scope("write","signals:write"))])
 async def outreach_signals_ack(req: AckRequest):
     db = get_db()
     now_iso = datetime.now(timezone.utc).isoformat()

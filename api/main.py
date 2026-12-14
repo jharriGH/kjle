@@ -158,6 +158,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# ── M3: key usage tracking (fire-and-forget; flag KJLE_KEY_TRACKING) ───────────
+from .lib.key_gate import KeyUsageMiddleware, require_read_key_for_paths
+app.add_middleware(KeyUsageMiddleware)
+
 # ── Router Registration ───────────────────────────────────────────────────────
 # ⚠️ Registration order matters — specific routes must come before catch-all /{id} routes:
 #    - lead_management before leads (prevents /leads/stats + /leads/bulk being swallowed)
@@ -171,7 +175,8 @@ app.include_router(integration_hub.router,        prefix=PREFIX,                
 app.include_router(budget_control.router,         prefix=PREFIX,                  tags=["Budget Control"])
 app.include_router(access_auth.router,            prefix=PREFIX,                  tags=["Access & Auth"])
 app.include_router(leads.router,                  prefix=PREFIX,                  tags=["Leads"])
-app.include_router(segments_engine.router,        prefix=PREFIX,                  tags=["Segmentation"])
+app.include_router(segments_engine.router,        prefix=PREFIX,                  tags=["Segmentation"],
+                   dependencies=[Depends(require_read_key_for_paths(f"{PREFIX}/segments/hot", f"{PREFIX}/segments/warm", f"{PREFIX}/segments/cold"))])
 app.include_router(segments.router,               prefix=PREFIX,                  tags=["Segments"])
 app.include_router(segment_manager.router,        prefix=PREFIX,                  tags=["Segment Manager"])
 app.include_router(pipeline.router,               prefix=PREFIX,                  tags=["Pipeline"])

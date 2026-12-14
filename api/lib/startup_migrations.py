@@ -153,6 +153,30 @@ _MIGRATIONS: list[tuple[str, str]] = [
               AND (timezone IS NULL OR timezone = '');
         """,
     ),
+    # ── M3 key access log (card 5100) ───────────────────────────────────────
+    (
+        "table: api_key_access_log",
+        """
+        CREATE TABLE IF NOT EXISTS api_key_access_log (
+          id BIGSERIAL PRIMARY KEY, ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+          kind TEXT NOT NULL, key_id UUID, key_prefix TEXT, consumer TEXT,
+          method TEXT, route TEXT, origin TEXT, user_agent TEXT, ip_prefix TEXT,
+          status_code INTEGER, required TEXT, detail TEXT
+        );
+        """,
+    ),
+    (
+        "index: api_key_access_log ts",
+        "CREATE INDEX IF NOT EXISTS idx_api_key_access_log_ts ON api_key_access_log (ts DESC);",
+    ),
+    (
+        "index: api_key_access_log kind",
+        "CREATE INDEX IF NOT EXISTS idx_api_key_access_log_kind_ts ON api_key_access_log (kind, ts DESC);",
+    ),
+    (
+        "index: api_key_access_log key",
+        "CREATE INDEX IF NOT EXISTS idx_api_key_access_log_key ON api_key_access_log (key_prefix, ts DESC);",
+    ),
 ]
 
 

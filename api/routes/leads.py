@@ -19,6 +19,7 @@ from ..database import get_db
 
 _logger = logging.getLogger(__name__)
 
+from ..lib.key_gate import require_read_key, require_scope
 router = APIRouter()
 
 # Dynamic-filter whitelist: only these columns may be filtered via the `filters` param.
@@ -141,7 +142,7 @@ def _apply_dynamic_filters(q, filters_str: str):
     return q
 
 
-@router.get("/leads")
+@router.get("/leads", dependencies=[Depends(require_read_key)])
 async def list_leads(
     request: Request,
     niche_slug:     Optional[str]   = Query(None, description="Filter by niche slug"),
@@ -420,7 +421,7 @@ async def list_leads(
     }
 
 
-@router.get("/leads/{lead_id}")
+@router.get("/leads/{lead_id}", dependencies=[Depends(require_read_key)])
 async def get_lead(lead_id: str):
     db = get_db()
     result = db.table("leads").select("*").eq("id", lead_id).execute()
@@ -429,7 +430,7 @@ async def get_lead(lead_id: str):
     return result.data[0]
 
 
-@router.get("/leads/search/q")
+@router.get("/leads/search/q", dependencies=[Depends(require_read_key)])
 async def search_leads(
     q: str = Query(..., min_length=2, description="Search term"),
     page: int = Query(1, ge=1),
@@ -455,7 +456,7 @@ async def search_leads(
     }
 
 
-@router.patch("/leads/{lead_id}")
+@router.patch("/leads/{lead_id}", dependencies=[Depends(require_scope("write", own_auth=False))])
 async def update_lead(lead_id: str, updates: dict):
     db = get_db()
     # Prevent overwriting system fields
@@ -469,7 +470,7 @@ async def update_lead(lead_id: str, updates: dict):
     return result.data[0]
 
 
-@router.delete("/leads/{lead_id}")
+@router.delete("/leads/{lead_id}", dependencies=[Depends(require_scope("write", own_auth=False))])
 async def soft_delete_lead(lead_id: str):
     db = get_db()
     result = db.table("leads").update({"is_active": False}).eq("id", lead_id).execute()
