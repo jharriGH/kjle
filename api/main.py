@@ -31,7 +31,7 @@ from .routes import health
 from .routes import leads
 from .routes import segments
 from .routes import segments_engine
-from .routes import segment_manager
+from .routes import segment_manager_gone as segment_manager  # H4: retired, returns 410
 from .routes import segment_builder
 from .routes import pipeline
 from .routes import costs
