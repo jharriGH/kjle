@@ -1,0 +1,49 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { classify, originAllowed } from "../src/routes.js";
+import worker from "../src/index.js";
+
+test("classify reads", () => {
+  for (const p of ["/leads", "/leads/abc-123", "/leads/search/q", "/contacts", "/contacts/category-breakdown", "/export/csv", "/pain/top", "/segments/hot", "/segments/xyz/leads", "/pipeline/status"])
+    assert.equal(classify("GET", p), "read", p);
+});
+test("classify blocked/admin", () => {
+  for (const [m, p] of [["GET", "/leads/stats"], ["GET", "/auth/keys"], ["POST", "/auth/keys"], ["GET", "/admin/settings"], ["POST", "/scheduler/run/x"],
+    ["POST", "/leads/1/dnc"], ["POST", "/leads/1/reclassify"], ["GET", "/budget/summary"], ["POST", "/push/demoenginez/batch"], ["DELETE", "/leads/1"], ["POST", "/leads"], ["GET", "/segments/saved"], ["POST", "/export/reachinbox"]])
+    assert.equal(classify(m, p), "blocked", `${m} ${p}`);
+});
+test("classify writes", () => {
+  assert.equal(classify("POST", "/dnc"), "write");
+  assert.equal(classify("PATCH", "/leads/42"), "write");
+});
+test("origins", () => {
+  assert.ok(originAllowed("https://kjleadzempire.com", "https://kjleadzempire.com"));
+  assert.ok(!originAllowed("https://evil.com", "https://kjleadzempire.com"));
+});
+
+const env = { UPSTREAM: "https://up.test", ALLOWED_ORIGINS: "https://kjleadzempire.com", LEAD_FINDER_READ_KEY: "READ", LEAD_FINDER_WRITE_KEY: "WRITE", DEV_ALLOW_NO_ACCESS: "true" };
+test("strips browser key/auth and injects read key", async () => {
+  let seen;
+  globalThis.fetch = async (u, init) => { seen = { u, h: init.headers }; return new Response("{}", { status: 200, headers: { "access-control-allow-origin": "*" } }); };
+  const r = await worker.fetch(new Request("https://p.test/kjle/v1/leads?limit=1", { headers: { origin: "https://kjleadzempire.com", "x-api-key": "BROWSERMASTER", authorization: "Bearer X", cookie: "a=b" } }), env);
+  assert.equal(r.status, 200);
+  assert.equal(seen.u, "https://up.test/kjle/v1/leads?limit=1");
+  assert.equal(seen.h.get("x-api-key"), "READ");
+  assert.equal(seen.h.get("authorization"), null);
+  assert.equal(seen.h.get("cookie"), null);
+  assert.equal(r.headers.get("access-control-allow-origin"), "https://kjleadzempire.com");
+});
+test("write uses write key; blocked 403; bad origin 403", async () => {
+  let seen;
+  globalThis.fetch = async (u, init) => { seen = init.headers; return new Response("{}"); };
+  await worker.fetch(new Request("https://p.test/kjle/v1/dnc", { method: "POST", body: "{}", headers: { "content-type": "application/json" } }), env);
+  assert.equal(seen.get("x-api-key"), "WRITE");
+  const b = await worker.fetch(new Request("https://p.test/kjle/v1/auth/keys"), env);
+  assert.equal(b.status, 403);
+  const o = await worker.fetch(new Request("https://p.test/kjle/v1/leads", { headers: { origin: "https://evil.com" } }), env);
+  assert.equal(o.status, 403);
+});
+test("fail closed without Access", async () => {
+  const r = await worker.fetch(new Request("https://p.test/kjle/v1/leads"), { ...env, DEV_ALLOW_NO_ACCESS: "false" });
+  assert.equal(r.status, 403);
+});
