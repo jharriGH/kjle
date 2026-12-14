@@ -9,7 +9,10 @@ DELETE /kjle/v1/leads/{id}       — soft delete (sets is_active=false)
 import logging
 import os
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+import asyncio
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel
 from typing import List, Optional
 from ..database import get_db
@@ -43,6 +46,25 @@ DYNAMIC_FILTER_COLUMNS = {
     "segment_label","enrichment_stage","data_quality_score",
     "accessibility_score","accessibility_violations","accessibility_critical","accessibility_scanned_at",
 }
+
+# Every query param accepted by GET /leads. Unknown params -> 422 (no silent no-ops).
+_LEADS_ALLOWED_PARAMS = frozenset({
+    "niche_slug", "state", "city", "min_pain", "max_pain",
+    "fit_demoenginez", "fit_reputation", "fit_schema_ranker", "fit_voicedrop",
+    "enrichment_stage", "email_state", "email_sub_state", "email_status", "filters",
+    "min_stars", "max_stars", "min_reviews", "max_reviews",
+    "has_facebook", "has_instagram", "has_linkedin", "has_website", "ssl",
+    "has_chatbot", "mobile_friendly", "parked", "has_schema_markup", "g_maps_claimed",
+    "source", "is_active", "exclude_email_suppressed", "min_word_count", "min_internal_pages",
+    "email_provider", "email_trust", "require_name_verified", "require_email_valid",
+    "has_contact_form", "exclude_do_not_contact", "exclude_recently_contacted", "product",
+    "page", "page_size", "order_by", "order_dir",
+})
+
+# Exact-count guard for the /leads total (seconds); falls back to the planner estimate on timeout.
+LEADS_COUNT_TIMEOUT_S = 8.0
+
+_LEADS_ORDERABLE = {"id","business_name","phone","email","website","city","state","niche_slug","pain_score","google_stars","google_review_count","created_at","data_quality_score","enrichment_stage","email_state","email_sub_state","email_status","email_provider","email_trust","last_audited_at","last_contacted_at","website_word_count","website_internal_page_count"}
 
 DYNAMIC_FILTER_OPS = {"eq","neq","gt","gte","lt","lte","isnull","notnull","like","ilike"}
 
@@ -121,6 +143,7 @@ def _apply_dynamic_filters(q, filters_str: str):
 
 @router.get("/leads")
 async def list_leads(
+    request: Request,
     niche_slug:     Optional[str]   = Query(None, description="Filter by niche slug"),
     state:          Optional[str]   = Query(None, description="Filter by US state (2-letter)"),
     city:           Optional[str]   = Query(None, description="Filter by city"),
@@ -158,11 +181,22 @@ async def list_leads(
     email_trust:        Optional[str]   = Query(None, description="Filter by email trust value(s). Single value or comma-separated list. Values: valid|catch_all|role|unconfirmable|invalid"),
     require_name_verified: Optional[bool] = Query(None, description="When true, restrict to name_website_verified=true; when false, restrict to name_website_verified=false; None = no filter"),
     require_email_valid: Optional[bool] = Query(None, description="When true, restrict to leads with email_status='valid'. When false or None, no filter."),
+    has_contact_form: Optional[bool] = Query(None, description="True = website_has_contact_form is true; False = false"),
+    exclude_do_not_contact: bool     = Query(True, description="Default true: drop do_not_contact=true and dnc_status in the blocked set (contact_frequency.DNC_BLOCKED_STATUSES)"),
+    exclude_recently_contacted: bool = Query(False, description="Drop leads contacted by ANY product <30d (SQL on last_contacted_at) and, when `product` is given, by that product <90d (lead_campaign_history). Same rule as contacts/eligible-for-campaign."),
+    product:        Optional[str]   = Query(None, description="Product slug for the per-product 90d rule (with exclude_recently_contacted)"),
     page:           int             = Query(1, ge=1),
     page_size:      int             = Query(50, ge=1, le=500),
     order_by:       str             = Query("pain_score", description="Column to sort by"),
     order_dir:      str             = Query("desc", description="asc|desc"),
 ):
+    unknown = sorted(k for k in request.query_params.keys() if k not in _LEADS_ALLOWED_PARAMS)
+    if unknown:
+        raise HTTPException(status_code=422, detail={
+            "error": "unknown_query_params",
+            "unknown": unknown,
+            "allowed": sorted(_LEADS_ALLOWED_PARAMS),
+        })
     db = get_db()
     offset = (page - 1) * page_size
 
@@ -282,6 +316,16 @@ async def list_leads(
             q = q.is_("name_website_verified", require_name_verified)
         if require_email_valid:
             q = q.eq("email_status", "valid").eq("email_valid", _b(True))
+        if has_contact_form is not None:
+            q = q.eq("website_has_contact_form", _b(has_contact_form))
+        if exclude_do_not_contact:
+            from ..lib.contact_frequency import DNC_BLOCKED_STATUSES
+            q = q.or_("do_not_contact.is.null,do_not_contact.is.false")
+            q = q.or_("dnc_status.is.null,dnc_status.not.in.(" + ",".join(DNC_BLOCKED_STATUSES) + ")")
+        if exclude_recently_contacted:
+            from ..lib.contact_frequency import ANY_PRODUCT_WINDOW_DAYS
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=ANY_PRODUCT_WINDOW_DAYS)).isoformat()
+            q = q.or_(f"last_contacted_at.is.null,last_contacted_at.lt.{cutoff}")
         if filters:
             q = _apply_dynamic_filters(q, filters)
         return q
@@ -296,7 +340,8 @@ async def list_leads(
             "data_quality_score, email_state, email_sub_state, email_status, email_valid, is_active, created_at, "
             "has_chatbot, mobile_friendly, is_parked, has_schema_markup, "
             "website_word_count, website_internal_page_count, website_content_page_estimate, "
-            "email_provider, email_trust, name_website_verified, last_audited_at"
+            "email_provider, email_trust, name_website_verified, last_audited_at, "
+            "website_has_contact_form, do_not_contact, last_contacted_at"
         ).eq("is_active", is_active)
     )
 
@@ -306,19 +351,18 @@ async def list_leads(
     # Belt-and-suspenders: if exact fails, fall back to estimated — total is NEVER 0.
     total = 0
     total_estimated = False
-    is_narrow = niche_slug is not None
 
-    if is_narrow:
-        try:
-            count_q = apply_filters(
-                db.table("leads").select("id", count="exact").eq("is_active", is_active)
-            )
-            count_result = count_q.range(0, 0).execute()
-            total = count_result.count if count_result.count is not None else 0
-        except Exception as exc:
-            _logger.warning("exact count failed (%s: %s) — falling back to estimated", type(exc).__name__, exc)
-            total_estimated = True
-    else:
+    def _exact_count():
+        cq = apply_filters(
+            db.table("leads").select("id", count="exact").eq("is_active", is_active)
+        )
+        return cq.range(0, 0).execute()
+
+    try:
+        count_result = await asyncio.wait_for(asyncio.to_thread(_exact_count), timeout=LEADS_COUNT_TIMEOUT_S)
+        total = count_result.count if count_result.count is not None else 0
+    except Exception as exc:
+        _logger.warning("exact count failed/timed out (%s: %s) — falling back to estimated", type(exc).__name__, exc)
         total_estimated = True
 
     if total_estimated:
@@ -333,6 +377,8 @@ async def list_leads(
             total = 0
 
     # Ordering + pagination
+    if order_by not in _LEADS_ORDERABLE and order_by not in DYNAMIC_FILTER_COLUMNS:
+        raise HTTPException(status_code=422, detail={"error": "invalid_order_by", "order_by": order_by})
     query = query.order(order_by, desc=(order_dir == "desc"), nullsfirst=False)
     query = query.range(offset, offset + page_size - 1)
 
@@ -349,6 +395,20 @@ async def list_leads(
             r for r in leads_data
             if (r.get("email") or "").strip().lower() not in suppressed_set
         ]
+
+    # Per-product 90d rule (needs lead_campaign_history) — same helper as contacts/eligible-for-campaign.
+    # Fails CLOSED (503) if history cannot be read.
+    if exclude_recently_contacted and product and leads_data:
+        from ..lib.contact_frequency import fetch_contact_summary, violates_frequency_rule
+        try:
+            sums = fetch_contact_summary(
+                db, [str(r["id"]) for r in leads_data],
+                {str(r["id"]): r.get("last_contacted_at") for r in leads_data},
+            )
+        except Exception as exc:
+            _logger.error("contact history lookup failed: %s", exc)
+            raise HTTPException(status_code=503, detail="contact_history_unavailable")
+        leads_data = [r for r in leads_data if not violates_frequency_rule(sums.get(str(r["id"]), {}), product)]
 
     return {
         "page":            page,
