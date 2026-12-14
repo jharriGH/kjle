@@ -303,8 +303,8 @@ def require_read_key_for_paths(*paths: str):
     ps = frozenset(paths)
 
     def _dep(request: Request) -> None:
-        route = getattr(request.scope.get("route"), "path", None) or request.url.path
-        if route in ps:
+        # Match on the full URL path (route.path may or may not carry the router prefix).
+        if request.url.path.rstrip("/") in ps:
             require_read_key(request)
 
     return _dep
