@@ -723,7 +723,14 @@ async def job_stale_cleanup() -> dict:
     - created_at < now() - 180 days
     - enrichment_stage = 0 (never enriched)
     - pain_score < 30 (low value)
+    - AND has NO usable email: email null/empty AND email_valid is not true
     Sets is_active=false on matching leads.
+
+    GUARD (2026-12-21, Jim): NEVER deactivate a lead with a usable email.
+    Website-less leads are permanently stuck at enrichment_stage=0 (stage-1
+    enrich only scrapes leads that have a website), so stage=0 alone is not a
+    "dead lead" signal. Valid-email website-less leads are sendable cold-email
+    targets and WebsiteEnginez/LeadGenz pitch targets.
     """
     job_name = "stale_cleanup"
     logger.info(f"[{job_name}] Starting...")
@@ -734,14 +741,20 @@ async def job_stale_cleanup() -> dict:
 
     stale_leads = (
         db.table("leads")
-        .select("id")
+        .select("id,email,email_valid")
         .eq("is_active", True)
         .eq("enrichment_stage", 0)
         .lt("pain_score", STALE_MAX_PAIN)
         .lt("created_at", cutoff)
+        .or_("email.is.null,email.eq.")
         .execute()
         .data or []
     )
+    # Belt-and-braces: never retire a lead with a non-empty email or a valid flag.
+    stale_leads = [
+        l for l in stale_leads
+        if l.get("email_valid") is not True and not (l.get("email") or "").strip()
+    ]
 
     deactivated = 0
     failed = 0
