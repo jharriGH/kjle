@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel
 from typing import List, Optional
 from ..database import get_db
+from ..lib.concurrency import run_write
 
 _logger = logging.getLogger(__name__)
 
@@ -458,6 +459,11 @@ async def search_leads(
 
 @router.patch("/leads/{lead_id}", dependencies=[Depends(require_scope("write", own_auth=False))])
 async def update_lead(lead_id: str, updates: dict):
+    # Bulk-writer path: bounded pool, off the event loop (lib/concurrency.py).
+    return await run_write(_update_lead_sync, lead_id, updates)
+
+
+def _update_lead_sync(lead_id: str, updates: dict):
     db = get_db()
     # Prevent overwriting system fields
     protected = {"id", "fingerprint", "created_at", "pain_score_computed_at"}
@@ -472,6 +478,10 @@ async def update_lead(lead_id: str, updates: dict):
 
 @router.delete("/leads/{lead_id}", dependencies=[Depends(require_scope("write", own_auth=False))])
 async def soft_delete_lead(lead_id: str):
+    return await run_write(_soft_delete_lead_sync, lead_id)
+
+
+def _soft_delete_lead_sync(lead_id: str):
     db = get_db()
     result = db.table("leads").update({"is_active": False}).eq("id", lead_id).execute()
     if not result.data:
@@ -495,6 +505,10 @@ class MailableBatchRequest(BaseModel):
 
 @router.post("/leads/mailable")
 async def set_mailable(body: MailableBatchRequest, _auth=Depends(verify_api_key)):
+    return await run_write(_set_mailable_sync, body)
+
+
+def _set_mailable_sync(body: MailableBatchRequest):
     if not body.updates:
         raise HTTPException(status_code=400, detail="updates list is empty")
     if len(body.updates) > MAILABLE_BATCH_MAX:

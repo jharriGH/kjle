@@ -351,7 +351,7 @@ class TestDncCheckEndpoint:
         from api.routes.outreach_contract import router
         app = FastAPI()
         app.include_router(router, prefix="/kjle/v1")
-        with patch("api.routes.outreach_contract.get_db", return_value=mock_db):
+        with patch("api.routes.outreach_contract.get_db_fast", return_value=mock_db):
             c = TestClient(app, raise_server_exceptions=False)
             return c.post("/kjle/v1/dnc/check", json=payload, headers=VALID_HEADERS)
 
@@ -559,3 +559,54 @@ class TestLeadsSearchEndpoint:
         # Confirm exclude_dnc=True is the default (DNC leads excluded)
         resp = self._post({})
         assert resp.status_code == 200
+
+
+# ── Concurrency isolation (send-stall fix) ───────────────────────────────────
+
+class TestEventLoopNotBlocked:
+    """A slow sync DB call in a write handler must not block /healthz or /dnc/check."""
+
+    def test_healthz_and_dnc_served_during_slow_signals(self):
+        import threading, time
+        from fastapi import FastAPI
+        from api.routes import outreach_contract as oc
+        import api.lib.concurrency as conc
+
+        slow_db = MagicMock()
+        def _slow(*a, **k):
+            time.sleep(1.5)
+            return MagicMock(data=[])
+        slow_db.table.return_value.update.return_value.eq.return_value.execute.side_effect = _slow
+        slow_db.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(data=[])
+        fast_db = MagicMock()
+        fast_db.table.return_value.select.return_value.in_.return_value.execute.return_value = MagicMock(data=[])
+
+        app = FastAPI()
+        app.include_router(oc.router, prefix="/kjle/v1")
+
+        @app.get("/healthz")
+        async def healthz():
+            return {"status": "ok"}
+
+        import httpx, asyncio
+
+        async def run():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+                payload = {"items": [{"kjle_lead_id": "x", "form_status": "ok"}] }
+                with patch.object(oc, "get_db", return_value=slow_db), \
+                     patch.object(oc, "get_db_fast", return_value=fast_db), \
+                     patch.object(oc, "_outreach_auth", lambda: "t"):
+                    app.dependency_overrides[oc._outreach_auth] = lambda: "t"
+                    from api.lib.key_gate import require_scope
+                    writers = [asyncio.create_task(c.post("/kjle/v1/outreach/signals", json=payload, headers=VALID_HEADERS)) for _ in range(6)]
+                    await asyncio.sleep(0.2)
+                    t0 = time.monotonic()
+                    h = await c.get("/healthz")
+                    elapsed_h = time.monotonic() - t0
+                    assert h.status_code == 200 and elapsed_h < 0.5
+                    d = await c.post("/kjle/v1/dnc/check", json={"items": [{"email": "a@b.com"}]}, headers=VALID_HEADERS)
+                    assert d.status_code == 200 and time.monotonic() - t0 < 1.0
+                    await asyncio.gather(*writers, return_exceptions=True)
+
+        asyncio.run(run())

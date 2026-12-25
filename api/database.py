@@ -10,6 +10,7 @@ log = logging.getLogger("kjle")
 
 _client: Client = None
 _batch_client: Client = None
+_fast_client: Client = None
 
 
 async def init_db():
@@ -17,7 +18,7 @@ async def init_db():
     indefinite hangs under concurrent load. Timeouts apply per-request to
     PostgREST; the global Client itself is long-lived and reused.
     """
-    global _client, _batch_client
+    global _client, _batch_client, _fast_client
     options = ClientOptions(
         # PostgREST request timeout (seconds). Was unset (could hang forever).
         # 30s is generous for our heaviest reads; anything longer suggests a
@@ -54,6 +55,15 @@ async def init_db():
     )
     log.info("Supabase batch client initialized with 650s PostgREST timeout")
 
+    # Latency-critical request-path client (DNC check). Own httpx pool so bulk
+    # writers sharing the 30s client can never exhaust its connections.
+    _fast_client = create_client(
+        settings.SUPABASE_URL,
+        settings.SUPABASE_SERVICE_KEY,
+        options=ClientOptions(postgrest_client_timeout=8, storage_client_timeout=8),
+    )
+    log.info("Supabase fast client initialized with 8s PostgREST timeout")
+
 
 def get_db() -> Client:
     if _client is None:
@@ -68,3 +78,12 @@ def get_db_batch() -> Client:
     if _batch_client is None:
         raise RuntimeError("Database not initialized")
     return _batch_client
+
+
+def get_db_fast() -> Client:
+    """Short-timeout (8s) client for latency-critical request-path reads
+    (POST /dnc/check). Fails fast so callers retry/fail closed instead of
+    hanging a worker behind a slow statement."""
+    if _fast_client is None:
+        return get_db()
+    return _fast_client

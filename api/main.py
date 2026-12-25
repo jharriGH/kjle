@@ -218,6 +218,12 @@ app.include_router(system_health.router,          prefix=PREFIX,                
 app.include_router(health_watchdog.router,        prefix=PREFIX,                  tags=["Pipeline Watchdog"])
 
 
+# ── Liveness: no auth, no DB, no threadpool — must answer even under write load ──
+@app.get("/healthz", include_in_schema=False)
+async def healthz():
+    return {"status": "ok"}
+
+
 # ── Empire-wide notification endpoints (top-level, x-brain-key auth) ──────────
 @app.post("/notify", dependencies=[Depends(verify_brain_key)], tags=["Notify"])
 async def post_notify(req: NotifyRequest):

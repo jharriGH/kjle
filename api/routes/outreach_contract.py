@@ -30,7 +30,8 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, field_validator
 
-from ..database import get_db
+from ..database import get_db, get_db_fast
+from ..lib.concurrency import run_dnc, run_write
 from ..lib.dead_site import dead_site_cutoff_iso, dead_site_keep_or, derive_website_status
 from ..lib.phone_utils import normalize_phone
 from ..lib.dnc_hardening import cache as _dnc_cache
@@ -461,11 +462,17 @@ def _count_from_stats_cache(db, niche_slugs: list[str]) -> Optional[int]:
 
 @router.post("/dnc/check", dependencies=[Depends(_outreach_auth)])
 async def outreach_dnc_check(req: DncCheckRequest):
+    # Sync DB work runs in the reserved DNC thread pool (never shared with bulk
+    # writers) with a hard deadline, so it cannot block the event loop.
+    return await run_dnc(_dnc_check_sync, req)
+
+
+def _dnc_check_sync(req: DncCheckRequest):
     """
     Batch DNC check. Checks email_suppressions (email), dnc_suppressions (phone),
     and email_suppressions domain-pattern (domain). No external provider calls.
     """
-    db = get_db()
+    db = get_db_fast()
 
     emails  = [(i, (item.email or "").strip().lower()) for i, item in enumerate(req.items) if item.email]
     phones  = [(i, item.phone) for i, item in enumerate(req.items) if item.phone]
@@ -610,6 +617,10 @@ async def outreach_dnc_write(
     req: DncWriteRequest,
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ):
+    return await run_dnc(_dnc_write_sync, req, idempotency_key)
+
+
+def _dnc_write_sync(req: DncWriteRequest, idempotency_key: Optional[str]):
     """
     Opt-out write. Global and permanent. Maps to existing suppression tables.
     email  → email_suppressions
@@ -725,6 +736,11 @@ async def outreach_signals(
     req: SignalsRequest,
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ):
+    # Bulk writer: bounded pool, off the event loop (see lib/concurrency.py).
+    return await run_write(_signals_sync, req, idempotency_key)
+
+
+def _signals_sync(req: SignalsRequest, idempotency_key: Optional[str]):
     """
     Signal writeback from ContactEnginez. Upserts form_status, site_dead,
     site_copyright_year, builder, outreach_socials onto leads.
