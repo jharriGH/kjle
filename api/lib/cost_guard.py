@@ -22,7 +22,14 @@ import os
 from datetime import datetime, timezone, date, timedelta
 from typing import Optional
 
+from anyio import to_thread as _to_thread
 from ..database import get_db
+
+
+async def _aio(fn, *args):
+    """Run sync DB work off the event loop (no shared limiter: cost_guard is
+    also used from scheduler jobs that run on short-lived event loops)."""
+    return await _to_thread.run_sync(fn, *args)
 
 logger = logging.getLogger(__name__)
 
@@ -151,8 +158,8 @@ async def check_budget(
     # Per-service daily cap
     svc_cap_key = SERVICE_TO_CAP_KEY.get(service)
     if svc_cap_key:
-        svc_cap = _get_cap(svc_cap_key, _DEFAULT_CAPS.get(service, 10.00))
-        svc_spent = _get_today_spend(service)
+        svc_cap = await _aio(_get_cap, svc_cap_key, _DEFAULT_CAPS.get(service, 10.00))
+        svc_spent = await _aio(_get_today_spend, service)
         if svc_spent + estimated_cost_usd > svc_cap:
             await log_halt(
                 job_name=job_name,
@@ -166,8 +173,8 @@ async def check_budget(
             return False
 
     # Global daily cap
-    total_cap = _get_cap(TOTAL_CAP_KEY, _DEFAULT_CAPS["_total_"])
-    total_spent = _get_today_spend(None)
+    total_cap = await _aio(_get_cap, TOTAL_CAP_KEY, _DEFAULT_CAPS["_total_"])
+    total_spent = await _aio(_get_today_spend, None)
     if total_spent + estimated_cost_usd > total_cap:
         await log_halt(
             job_name=job_name,
@@ -181,8 +188,8 @@ async def check_budget(
         return False
 
     # Monthly cap
-    monthly_cap = _get_cap(MONTHLY_CAP_KEY, _DEFAULT_CAPS["_monthly_"])
-    month_spent = _get_month_spend()
+    monthly_cap = await _aio(_get_cap, MONTHLY_CAP_KEY, _DEFAULT_CAPS["_monthly_"])
+    month_spent = await _aio(_get_month_spend)
     if month_spent + estimated_cost_usd > monthly_cap:
         await log_halt(
             job_name=job_name,
@@ -222,7 +229,7 @@ async def log_cost(
             "metadata":      metadata,
             "occurred_at":   datetime.now(timezone.utc).isoformat(),
         }
-        db.table("enrichment_cost_log").insert(row).execute()
+        await _aio(db.table("enrichment_cost_log").insert(row).execute)
     except Exception as e:
         logger.critical(
             f"cost_guard.log_cost FAILED — spend row NOT recorded "
@@ -253,7 +260,7 @@ async def log_halt(
             "metadata":                 metadata,
             "occurred_at":              datetime.now(timezone.utc).isoformat(),
         }
-        db.table("budget_halt_log").insert(row).execute()
+        await _aio(db.table("budget_halt_log").insert(row).execute)
         logger.warning(
             f"BUDGET HALT [{service}] job={job_name} spent=${current_spend:.4f} cap=${cap_value:.2f}"
         )

@@ -14,6 +14,8 @@ accidentally dial.
 from __future__ import annotations
 
 import logging
+
+from .concurrency import aexec
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -45,12 +47,11 @@ async def is_tcpa_litigator(phone_e164: str, db) -> dict:
         return {"is_litigator": False, "matched_row": None}
 
     try:
-        res = (
+        res = await aexec(
             db.table("tcpa_litigators")
             .select("*")
             .eq("phone", phone_e164)
             .limit(1)
-            .execute()
         )
     except Exception as e:
         logger.warning(f"tcpa_check: tcpa_litigators read failed for {phone_e164}: {e}")

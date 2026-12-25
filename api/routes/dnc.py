@@ -29,6 +29,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, 
 from pydantic import BaseModel
 
 from ..database import get_db
+from ..lib.concurrency import aexec
 from ..lib import cost_guard
 from ..lib.cache_refresh import refresh_phone_in_background
 from ..lib.dnc_provider import DNCResult, get_active_provider
@@ -254,11 +255,11 @@ async def _perform_check_uncached(
     #    When a protected suppression is present, fall through so step 1 returns
     #    is_dnc=True with the real reason and logs it to dnc_audit_log.
     try:
-        wl = db.table("dnc_whitelist").select("phone").eq("phone", phone).execute()
+        wl = await aexec(db.table("dnc_whitelist").select("phone").eq("phone", phone))
         if wl.data:
             _has_protected = False
             try:
-                _sc = db.table("dnc_suppressions").select("reason").eq("phone", phone).execute()
+                _sc = await aexec(db.table("dnc_suppressions").select("reason").eq("phone", phone))
                 for _sr in (_sc.data or []):
                     if not _is_test_probe_suppression(_sr.get("reason") or ""):
                         _has_protected = True
@@ -307,7 +308,7 @@ async def _perform_check_uncached(
 
     # 1. Internal suppression list — free, fastest path
     try:
-        sup = db.table("dnc_suppressions").select("phone, reason").eq("phone", phone).execute()
+        sup = await aexec(db.table("dnc_suppressions").select("phone, reason").eq("phone", phone))
         if sup.data:
             row = sup.data[0]
             _audit(
@@ -391,11 +392,10 @@ async def _perform_check_uncached(
     #                                   so the next caller gets fresh data
     #      c. now >= hard_expires_at  — fall through to fresh provider lookup
     try:
-        c = (
+        c = await aexec(
             db.table("dnc_cache")
             .select("*")
             .eq("phone", phone)
-            .execute()
         )
         if c.data:
             row = c.data[0]
@@ -525,7 +525,7 @@ async def _perform_check_uncached(
     hard_expires_at = (now_dt + timedelta(days=ttl_days + ext_days)).isoformat()
 
     try:
-        db.table("dnc_cache").upsert({
+        await aexec(db.table("dnc_cache").upsert({
             "phone":             phone,
             "is_dnc":            result.is_dnc,
             "dnc_reason":        result.reason or "",
@@ -538,7 +538,7 @@ async def _perform_check_uncached(
             "raw_response":      result.raw_response or {},
             "source_provider":   result.provider or "searchbug",
             "refresh_in_flight": False,
-        }, on_conflict="phone").execute()
+        }, on_conflict="phone"))
     except Exception as e:
         logger.error(f"dnc: cache upsert failed for {phone}: {e}")
 
@@ -547,7 +547,7 @@ async def _perform_check_uncached(
     #     short-circuit at the pre-cache guard (Slice 3A) at $0 cost.
     if result.tcpa_litigator:
         try:
-            db.table("tcpa_litigators").upsert({
+            await aexec(db.table("tcpa_litigators").upsert({
                 "phone":               phone,
                 "source":              "searchbug_harvest",
                 "name":                None,
@@ -560,7 +560,7 @@ async def _perform_check_uncached(
                     "line_type":      result.line_type or "unknown",
                     "dnc_reason":     result.reason or "",
                 },
-            }, on_conflict="phone").execute()
+            }, on_conflict="phone"))
             logger.info(f"dnc: harvested TCPA litigator from Searchbug: {phone}")
         except Exception as e:
             logger.error(f"dnc: tcpa_litigators harvest upsert failed for {phone}: {e}")
@@ -659,11 +659,10 @@ async def _perform_email_check(raw_email: str, source: str) -> dict:
     lookup_ok = True
 
     try:
-        res = (
+        res = await aexec(
             db.table("email_suppressions")
             .select("email, reason, source")
             .eq("email", email)
-            .execute()
         )
         if res.data:
             row = res.data[0]

@@ -91,3 +91,11 @@ async def run_dnc(fn: Callable[..., Any], *args: Any) -> Any:
             return await to_thread.run_sync(fn, *args, limiter=dnc_limiter)
     except TimeoutError:
         raise _busy("dnc check timed out, retry", 1)
+
+
+async def aexec(builder: Any) -> Any:
+    """Await a postgrest query builder's .execute() off the event loop, in the
+    reserved DNC pool. Use inside async handlers that must stay non-blocking:
+        res = await aexec(db.table("t").select("*").eq("k", v))"""
+    _, dnc_limiter = _limiters()
+    return await to_thread.run_sync(builder.execute, limiter=dnc_limiter)

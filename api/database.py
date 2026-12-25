@@ -5,6 +5,7 @@ from supabase import create_client, Client
 from supabase.client import ClientOptions
 from .config import settings
 import logging
+from .lib.resilient_db import harden_client
 
 log = logging.getLogger("kjle")
 
@@ -33,6 +34,7 @@ async def init_db():
         settings.SUPABASE_SERVICE_KEY,
         options=options,
     )
+    harden_client(_client, "std")
     log.info("Supabase client initialized with 30s PostgREST timeout")
 
     # 2026-11-19 (KJLE_SCHEDULER_FIX): a handful of nightly batch jobs scan
@@ -53,6 +55,7 @@ async def init_db():
         settings.SUPABASE_SERVICE_KEY,
         options=batch_options,
     )
+    harden_client(_batch_client, "batch")
     log.info("Supabase batch client initialized with 650s PostgREST timeout")
 
     # Latency-critical request-path client (DNC check). Own httpx pool so bulk
@@ -62,6 +65,7 @@ async def init_db():
         settings.SUPABASE_SERVICE_KEY,
         options=ClientOptions(postgrest_client_timeout=8, storage_client_timeout=8),
     )
+    harden_client(_fast_client, "fast")
     log.info("Supabase fast client initialized with 8s PostgREST timeout")
 
 
