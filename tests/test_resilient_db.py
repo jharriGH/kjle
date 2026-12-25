@@ -78,3 +78,18 @@ def test_aexec_does_not_block_event_loop():
 
     r, ticks = asyncio.run(main())
     assert r == "done" and ticks >= 10
+
+
+def test_real_client_uses_http1_bounded_pool():
+    import os
+    os.environ.setdefault("SUPABASE_URL", "https://x.supabase.co")
+    os.environ.setdefault("SUPABASE_SERVICE_KEY", "a.b.c")
+    from supabase import create_client
+    c = create_client("https://x.supabase.co", "eyJhbGciOi.eyJyb2xlIjoi.c2ln")
+    harden_client(c, "t", max_conn=7)
+    sess = c.postgrest.session
+    assert sess._kjle_hardened
+    assert str(sess.base_url).startswith("https://x.supabase.co")
+    assert "apikey" in {k.lower() for k in sess.headers}
+    assert sess._transport._pool._http2 is False
+    assert sess._transport._pool._max_connections == 7

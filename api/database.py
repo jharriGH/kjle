@@ -55,7 +55,7 @@ async def init_db():
         settings.SUPABASE_SERVICE_KEY,
         options=batch_options,
     )
-    harden_client(_batch_client, "batch")
+    harden_client(_batch_client, "batch", max_conn=6)
     log.info("Supabase batch client initialized with 650s PostgREST timeout")
 
     # Latency-critical request-path client (DNC check). Own httpx pool so bulk
@@ -65,7 +65,7 @@ async def init_db():
         settings.SUPABASE_SERVICE_KEY,
         options=ClientOptions(postgrest_client_timeout=8, storage_client_timeout=8),
     )
-    harden_client(_fast_client, "fast")
+    harden_client(_fast_client, "fast", max_conn=20)
     log.info("Supabase fast client initialized with 8s PostgREST timeout")
 
 
