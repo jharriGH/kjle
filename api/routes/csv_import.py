@@ -353,10 +353,19 @@ async def import_csv(upload_id: str, opts: ImportOptions, db=Depends(get_db)):
             lead: Dict[str, Any] = {}
 
             # Map CSV columns -> lead fields
+            # An absent or empty mapped column must never overwrite a value
+            # already set by an earlier column (e.g. "email" and "Email Address"
+            # both -> email; only "email" exists in the file).
             for csv_col, lead_field in mapping.items():
-                raw_val = row.get(csv_col, "")
-                if raw_val is not None:
-                    lead[lead_field] = str(raw_val).strip()
+                if csv_col not in row:
+                    continue
+                raw_val = row.get(csv_col)
+                if raw_val is None:
+                    continue
+                sval = str(raw_val).strip()
+                if sval == "":
+                    continue
+                lead[lead_field] = sval
 
             # ── phone validation ──────────────────────────────────────────
             raw_phone = lead.get("phone", "")

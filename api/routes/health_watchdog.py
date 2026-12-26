@@ -355,6 +355,69 @@ async def health_overview():
 
 
 
+def check_ingestion_email_yield(db) -> dict:
+    """Ingestion email-capture watchdog (pure DB count, no external calls).
+
+    Over the last 24h: created = leads by created_at, with_email = those with a
+    non-empty email. RED if created >= 2000 AND rate < 20%, else healthy. Upserts
+    job_health row job_key='ingestion_email_yield'. Guards against the class of bug
+    where a CSV mapping silently blanks every ingested email.
+    """
+    from datetime import timedelta
+
+    job_key = "ingestion_email_yield"
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(hours=24)).isoformat()
+    out = {"job_key": job_key, "status": "unknown", "created": None,
+           "with_email": None, "rate": None, "detail": "", "transitioned_red": False}
+    try:
+        try:
+            from ..database import get_db_batch
+            cdb = get_db_batch()
+        except Exception:
+            cdb = db
+        created = cdb.table("leads").select("id", count="exact").gte(
+            "created_at", since).limit(1).execute().count or 0
+        with_email = cdb.table("leads").select("id", count="exact").gte(
+            "created_at", since).not_.is_("email", "null").neq(
+            "email", "").limit(1).execute().count or 0
+        rate = (with_email / created) if created else 0.0
+        status = "red" if (created >= 2000 and rate < 0.20) else "healthy"
+        detail = f"created={created} with_email={with_email} rate={rate * 100:.1f}%"
+        out.update(status=status, created=created, with_email=with_email,
+                   rate=rate, detail=detail)
+    except Exception as e:
+        logger.error(f"[watchdog] ingestion_email_yield count failed: {e}")
+        out.update(status="unknown", detail=f"check_error: {str(e)[:200]}")
+        return out
+
+    try:
+        prior = (db.table("job_health").select("status").eq("job_key", job_key)
+                 .limit(1).execute().data or [])
+        prior_status = prior[0].get("status") if prior else None
+        out["transitioned_red"] = out["status"] == "red" and prior_status != "red"
+        ts = now.isoformat()
+        db.table("job_health").upsert({
+            "job_key":         job_key,
+            "display_name":    "Ingestion \u2014 Email Capture Rate",
+            "category":        "ingestion",
+            "enabled":         True,
+            "status":          out["status"],
+            "detail":          out["detail"],
+            "last_checked_at": ts,
+            "updated_at":      ts,
+        }, on_conflict="job_key").execute()
+    except Exception as e:
+        logger.error(f"[watchdog] ingestion_email_yield job_health upsert failed: {e}")
+        out["detail"] += f" (job_health write failed: {str(e)[:120]})"
+    return out
+
+
+def _email_yield_digest_section(ey: dict) -> str:
+    label = {"red": "RED", "healthy": "GREEN"}.get(ey.get("status"), "UNKNOWN")
+    return f"\nIngestion Email Capture (24h): {label} - {ey.get('detail')}\n"
+
+
 def _integrity_digest_section(stalled: list) -> str:
     if not stalled:
         return "\nPipeline Integrity (per batch): GREEN - no stalled batches\n"
@@ -400,6 +463,7 @@ async def run_watchdog(digest: bool = False) -> dict:
     """Compute health, insert snapshot, send alerts. Returns the full result dict."""
     db = get_db()
 
+    email_yield  = check_ingestion_email_yield(db)
     result       = compute_health()
     overall      = result["overall"]
     red_count    = result["red_count"]
@@ -458,6 +522,19 @@ async def run_watchdog(digest: bool = False) -> dict:
         )
         emails_sent.append({"type": "alert", "ok": res.get("ok"), "id": res.get("id")})
 
+    # ALERT: ingestion email-yield flipped to red (separate from pipeline overall)
+    if email_yield.get("transitioned_red"):
+        res = await send_email(
+            to=ALERT_RECIPIENT,
+            subject="\U0001f534 KJLE ALERT: ingestion email capture collapsed",
+            body_text=(
+                "KJLE ingestion email-yield is RED: "
+                f"{email_yield['detail']} (last 24h).\n"
+                "Leads are loading without emails - check CSV field mapping / feeder."
+            ),
+        )
+        emails_sent.append({"type": "email_yield_alert", "ok": res.get("ok"), "id": res.get("id")})
+
     # DIGEST: always send when digest=True
     if digest:
         stage_n = result["stage_numbers"]
@@ -475,6 +552,7 @@ async def run_watchdog(digest: bool = False) -> dict:
             f"  pending_batch      : {stage_n['pending_batch']}\n"
             f"  send_ready         : {stage_n['send_ready']}\n"
             + _integrity_digest_section(result.get("integrity_stalled") or [])
+            + _email_yield_digest_section(email_yield)
             + _provider_niche_digest_section(db)
         )
         res = await send_email(
@@ -496,6 +574,7 @@ async def run_watchdog(digest: bool = False) -> dict:
 
     return {
         "result":      result,
+        "email_yield": email_yield,
         "emails_sent": emails_sent,
         "alerted":     alerted,
     }
