@@ -201,6 +201,52 @@ def _compute_fingerprint(phone: str, business_name: str) -> Optional[str]:
     return hashlib.sha256(f"{phone10}:{normname}".encode()).hexdigest()[:32]
 
 
+_FILL_FIELDS = ("email", "website", "address", "city", "state", "zip",
+                "facebook_url", "instagram_url", "linkedin_url")
+
+
+def _blank(v) -> bool:
+    return v is None or (isinstance(v, str) and v.strip() == "")
+
+
+def _fill_blank_fields(db, candidates: Dict[str, dict]) -> int:
+    """ON CONFLICT (fingerprint) the insert is DO NOTHING, so a lead first ingested
+    without an email never gains one. For fingerprints that already exist, fill
+    email (and other blank fields) from the incoming row. Never overwrites a
+    non-empty value. Returns number of leads that gained an email."""
+    filled = 0
+    fps = list(candidates)
+    for i in range(0, len(fps), 200):
+        sub = fps[i:i + 200]
+        try:
+            res = (db.table("leads").select("id,fingerprint," + ",".join(_FILL_FIELDS))
+                   .in_("fingerprint", sub).execute())
+        except Exception as e:
+            logger.warning(f"[csv-import] fill-on-conflict select failed: {e}")
+            continue
+        for ex in (res.data or []):
+            inc = candidates.get(ex.get("fingerprint"))
+            if not inc or not ex.get("id"):
+                continue
+            patch = {f: inc[f] for f in _FILL_FIELDS
+                     if not _blank(inc.get(f)) and _blank(ex.get(f))}
+            if not patch:
+                continue
+            if "email" in patch:
+                patch["contactable"] = True
+            try:
+                q = db.table("leads").update(patch).eq("id", ex["id"])
+                if "email" in patch:
+                    # race guard: only if still blank
+                    q = q.or_("email.is.null,email.eq.")
+                r = q.execute()
+                if "email" in patch and r.data:
+                    filled += 1
+            except Exception as e:
+                logger.warning(f"[csv-import] fill-on-conflict update failed for {ex['id']}: {e}")
+    return filled
+
+
 def _parse_csv_bytes(content: bytes) -> tuple[List[str], List[dict]]:
     """Return (headers, rows_as_dicts)."""
     text = content.decode("utf-8-sig", errors="replace")
@@ -347,10 +393,17 @@ async def import_csv(upload_id: str, opts: ImportOptions, db=Depends(get_db)):
                 logger.warning(f"[csv-import] Could not fetch existing fingerprints for dedup: {e}")
 
     to_insert: List[tuple] = []  # (row_num, lead) queued for bulk insert
+    fill_candidates: Dict[str, dict] = {}  # fingerprint -> incoming lead (valid email) for fill-on-conflict
+    email_filled = 0
+    dbg = {"raw_email": 0, "after_mapping": 0, "after_valid_email": 0,
+           "queued_with_email": 0, "inserted_with_email": 0}
+    email_cols = [c for c, f in mapping.items() if f == "email"]
     for idx, row in enumerate(rows):
         row_num = idx + 1
         try:
             lead: Dict[str, Any] = {}
+            if any(str(row.get(c) or "").strip() for c in email_cols):
+                dbg["raw_email"] += 1
 
             # Map CSV columns -> lead fields
             # An absent or empty mapped column must never overwrite a value
@@ -367,6 +420,9 @@ async def import_csv(upload_id: str, opts: ImportOptions, db=Depends(get_db)):
                     continue
                 lead[lead_field] = sval
 
+            if lead.get("email"):
+                dbg["after_mapping"] += 1
+
             # ── phone validation ──────────────────────────────────────────
             raw_phone = lead.get("phone", "")
             clean_phone = _clean_phone(raw_phone)
@@ -379,16 +435,22 @@ async def import_csv(upload_id: str, opts: ImportOptions, db=Depends(get_db)):
             # ── fingerprint ───────────────────────────────────────────────
             fp = _compute_fingerprint(clean_phone, lead.get("business_name", ""))
 
-            # ── duplicate check (fingerprint primary, phone secondary) ─────
-            if opts.skip_duplicates:
-                if (fp is not None and fp in existing_fingerprints) or clean_phone in existing_phones:
-                    skipped_duplicate += 1
-                    continue
-
             # ── email validation (soft — skip field if invalid) ───────────
             if "email" in lead and lead["email"]:
                 if not _valid_email(lead["email"]):
                     lead.pop("email", None)
+            if lead.get("email"):
+                dbg["after_valid_email"] += 1
+
+            # ── duplicate check (fingerprint primary, phone secondary) ─────
+            if opts.skip_duplicates:
+                if (fp is not None and fp in existing_fingerprints) or clean_phone in existing_phones:
+                    skipped_duplicate += 1
+                    # Fingerprint hit + valid incoming email: the existing lead may
+                    # have been ingested email-less. Queue a fill-blanks-only update.
+                    if fp is not None and fp in existing_fingerprints and lead.get("email"):
+                        fill_candidates.setdefault(fp, lead)
+                    continue
 
             # ── niche normalization ───────────────────────────────────────
             if opts.niche_slug_override:
@@ -455,6 +517,8 @@ async def import_csv(upload_id: str, opts: ImportOptions, db=Depends(get_db)):
 
             # ── queue for bulk insert (actual insert happens after loop) ───
             to_insert.append((row_num, lead))
+            if lead.get("email"):
+                dbg["queued_with_email"] += 1
             existing_phones.add(clean_phone)  # update local set (intra-batch dedup)
             if fp:
                 existing_fingerprints.add(fp)  # intra-batch fingerprint dedup
@@ -477,6 +541,7 @@ async def import_csv(upload_id: str, opts: ImportOptions, db=Depends(get_db)):
                 lead_batch, on_conflict="fingerprint", ignore_duplicates=True
             ).execute()
             n_inserted = len(res.data) if res.data else 0
+            dbg["inserted_with_email"] += sum(1 for r in (res.data or []) if r.get("email"))
             imported += n_inserted
             skipped_duplicate += len(lead_batch) - n_inserted
         except Exception as bulk_err:
@@ -500,8 +565,17 @@ async def import_csv(upload_id: str, opts: ImportOptions, db=Depends(get_db)):
                         logger.error(f"[csv-import] Failed row {rnum} insert: {row_err}")
                         failed_rows.append({"row": rnum, "data": lead, "reason": str(row_err)})
 
+    # ── fill-on-conflict: backfill blank email (and blank fields) on leads that
+    # already exist under the same fingerprint. Never overwrites a non-empty value.
+    if fill_candidates:
+        email_filled = _fill_blank_fields(db, fill_candidates)
+
+    if os.getenv("CSV_IMPORT_DEBUG", "").lower() in {"1", "true", "yes", "on"}:
+        logger.info(f"[csv-import][debug] {filename}: {dbg} conflict_email_candidates="
+                    f"{len(fill_candidates)} email_filled={email_filled}")
+
     logger.info(
-        f"[csv-import] {filename}: {imported} inserted, "
+        f"[csv-import] {filename}: {imported} inserted, {email_filled} email-filled, "
         f"{skipped_duplicate} skipped-duplicate, "
         f"{skipped_invalid} skipped-invalid"
     )
@@ -540,6 +614,7 @@ async def import_csv(upload_id: str, opts: ImportOptions, db=Depends(get_db)):
         "filename": filename,
         "total_rows": total_rows,
         "imported": imported,
+        "email_filled": email_filled,
         "skipped_duplicate": skipped_duplicate,
         "skipped_invalid": skipped_invalid,
         "failed": failed,

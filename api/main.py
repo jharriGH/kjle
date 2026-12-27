@@ -82,6 +82,11 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 logger = logging.getLogger(__name__)
+try:
+    from .lib.redact import install_log_redaction
+    install_log_redaction()
+except Exception:  # never block startup on the guard
+    pass
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────

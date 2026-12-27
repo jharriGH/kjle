@@ -55,4 +55,18 @@ class Settings(BaseSettings):
         extra = "ignore"
 
 
-settings = Settings()
+def _load_settings() -> Settings:
+    # A pydantic ValidationError embeds input_value (e.g. a truncated DATABASE_URL).
+    # Re-raise with field names only and drop the chained original.
+    try:
+        return Settings()
+    except Exception as e:  # noqa: BLE001
+        from pydantic import ValidationError
+        if isinstance(e, ValidationError):
+            fields = ", ".join(sorted({".".join(str(x) for x in err["loc"]) + ": " + err["type"] for err in e.errors()}))
+            raise RuntimeError(f"Settings validation failed (values redacted): {fields}") from None
+        from .lib.redact import redact
+        raise RuntimeError(redact(e)) from None
+
+
+settings = _load_settings()
