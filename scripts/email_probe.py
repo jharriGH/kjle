@@ -37,7 +37,7 @@ def fp(phone, name):
     return hashlib.sha256(f"{d}:{n}".encode()).hexdigest()[:32]
 
 
-def run(path, n, fresh):
+def run(path, n, fresh, nullmode=False):
     conn = psycopg2.connect(dburl(), connect_timeout=15)
     cur = conn.cursor()
     rd = csv.DictReader(open(path, newline="", encoding="utf-8-sig", errors="replace"))
@@ -48,13 +48,15 @@ def run(path, n, fresh):
         f = fp(row.get("phone"), row.get("name"))
         if "@" in e and f:
             cand.append((f, row))
-        if len(cand) >= (n * 8 if fresh else n):
+        if len(cand) >= (n * 8 if (fresh or nullmode) else n):
             break
     fps = [c[0] for c in cand]
     cur.execute("select fingerprint, (email is not null and email<>'') from leads where fingerprint = any(%s)", (fps,))
     exist = dict(cur.fetchall())
     if fresh:
         cand = [c for c in cand if c[0] not in exist][:n]
+    if nullmode:  # existing lead with blank email, incoming row has one
+        cand = [c for c in cand if c[0] in exist and not exist[c[0]]][:n]
     pre_exist = sum(1 for f, _ in cand if f in exist)
     pre_exist_email = sum(1 for f, _ in cand if exist.get(f))
     marker = f"EMAILFIX_PROBE_{int(time.time())}.csv"
@@ -64,11 +66,14 @@ def run(path, n, fresh):
     key = feeder.vault("API_SECRET_KEY_NEXT")
     imported, dups = feeder.upload_chunk(key, rows, header, marker)
     print(f"api: imported={imported} duplicates={dups}")
+    if nullmode:
+        cur.execute("select count(*) from leads where fingerprint=any(%s) and email is not null and email<>''", ([f for f, _ in cand],))
+        print(f"NULLMODE sent={len(cand)} existing_null_email_leads_now_with_email={cur.fetchone()[0]}")
     cur.execute("select count(*), count(*) filter (where email is not null and email<>'') "
                 "from leads where source_file=%s", (marker,))
     landed, with_email = cur.fetchone()
     print(f"RESULT landed={landed} landed_with_email={with_email}")
-    if pre_exist:
+    if pre_exist and not nullmode:
         sent_fps = [f for f, _ in cand]
         cur.execute("select count(*) filter (where email is not null and email<>'') from leads where fingerprint=any(%s)", (sent_fps,))
         print(f"email now present across all sent fingerprints={cur.fetchone()[0]} of {len(sent_fps)}")
@@ -89,4 +94,4 @@ if __name__ == "__main__":
         clean()
     else:
         a = [x for x in sys.argv[2:] if not x.startswith("--")]
-        run(a[0], int(a[1]) if len(a) > 1 else 200, "--fresh" in sys.argv)
+        run(a[0], int(a[1]) if len(a) > 1 else 200, "--fresh" in sys.argv, "--nullmode" in sys.argv)
