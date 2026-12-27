@@ -42,6 +42,7 @@ LEAD_FIELDS = [
     "address", "city", "state", "zip",
     "niche_slug", "pain_score", "notes",
     "owner_name", "google_stars", "google_review_count",
+    "yelp_url",
 ]
 
 FIELD_ALIASES: Dict[str, List[str]] = {
@@ -55,6 +56,7 @@ FIELD_ALIASES: Dict[str, List[str]] = {
     "niche_slug":          ["niche", "category", "type", "industry", "vertical", "niche_slug"],
     "pain_score":          ["pain", "pain_score", "score", "priority"],
     "owner_name":          ["owner", "owner_name", "contact", "contact_name"],
+    "yelp_url":            ["yelp", "yelp_url", "yelp_link", "yelp_profile"],
     "google_stars":        ["stars", "rating", "google_stars", "google_rating"],
     "google_review_count": ["reviews", "review_count", "google_reviews"],
 }

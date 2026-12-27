@@ -413,6 +413,68 @@ def check_ingestion_email_yield(db) -> dict:
     return out
 
 
+def check_scan_fields_yield(db) -> dict:
+    """Enrich-daemon field-scan yield (pure DB counts, no external calls).
+
+    Last 24h: scanned = leads with scan_fields_at in window; found = whatsapp / messenger
+    present on those leads, and emails harvested (email_harvested_at in window).
+    RED if scanned > 0 but found ~ 0 (<0.5% of scanned, min 20 scanned so a tiny sample
+    cannot flip it); YELLOW if nothing was scanned in 24h (scanner idle/not running);
+    else healthy. Upserts job_health row job_key='scan_fields_yield'.
+    """
+    from datetime import timedelta
+
+    job_key = "scan_fields_yield"
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(hours=24)).isoformat()
+    out = {"job_key": job_key, "status": "unknown", "scanned": None, "whatsapp": None,
+           "messenger": None, "emails": None, "detail": ""}
+    try:
+        try:
+            from ..database import get_db_batch
+            cdb = get_db_batch()
+        except Exception:
+            cdb = db
+
+        def _cnt(q):
+            return q.limit(1).execute().count or 0
+        base = lambda: cdb.table("leads").select("id", count="exact").gte("scan_fields_at", since)
+        scanned = _cnt(base())
+        wa = _cnt(base().not_.is_("whatsapp", "null"))
+        msg = _cnt(base().not_.is_("messenger", "null"))
+        emails = _cnt(cdb.table("leads").select("id", count="exact").gte("email_harvested_at", since))
+        found = wa + msg + emails
+        if scanned == 0:
+            status = "yellow"
+        elif scanned >= 20 and (found / scanned) < 0.005:
+            status = "red"
+        else:
+            status = "healthy"
+        out.update(status=status, scanned=scanned, whatsapp=wa, messenger=msg, emails=emails,
+                   detail=f"scanned={scanned} whatsapp={wa} messenger={msg} emails={emails}")
+    except Exception as e:
+        logger.error(f"[watchdog] scan_fields_yield count failed: {e}")
+        out.update(status="unknown", detail=f"check_error: {str(e)[:200]}")
+        return out
+
+    try:
+        ts = now.isoformat()
+        db.table("job_health").upsert({
+            "job_key":         job_key,
+            "display_name":    "Enrich Daemon \u2014 Field Scan Yield (24h)",
+            "category":        "enrichment",
+            "enabled":         True,
+            "status":          out["status"],
+            "detail":          out["detail"],
+            "last_checked_at": ts,
+            "updated_at":      ts,
+        }, on_conflict="job_key").execute()
+    except Exception as e:
+        logger.error(f"[watchdog] scan_fields_yield job_health upsert failed: {e}")
+        out["detail"] += f" (job_health write failed: {str(e)[:120]})"
+    return out
+
+
 def _email_yield_digest_section(ey: dict) -> str:
     label = {"red": "RED", "healthy": "GREEN"}.get(ey.get("status"), "UNKNOWN")
     return f"\nIngestion Email Capture (24h): {label} - {ey.get('detail')}\n"
@@ -608,6 +670,7 @@ async def run_watchdog(digest: bool = False) -> dict:
 
     email_yield  = check_ingestion_email_yield(db)
     recovery     = check_email_recovery_health(db, force=digest)
+    scan_yield   = check_scan_fields_yield(db)
     result       = compute_health()
     overall      = result["overall"]
     red_count    = result["red_count"]
@@ -736,6 +799,7 @@ async def run_watchdog(digest: bool = False) -> dict:
         "result":      result,
         "email_yield": email_yield,
         "email_recovery": recovery,
+        "scan_fields_yield": scan_yield,
         "emails_sent": emails_sent,
         "alerted":     alerted,
     }
