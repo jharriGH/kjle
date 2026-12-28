@@ -98,7 +98,7 @@ SCAN_BACKLOG_CHUNK    = int(os.environ.get("SCAN_BACKLOG_CHUNK", "50"))     # pa
 SCAN_BACKLOG_PAUSE_S  = float(os.environ.get("SCAN_BACKLOG_PAUSE_S", "3"))  # sleep after each backlog chunk
 _SCAN_COLS = "whatsapp, messenger, yelp_url, owner_name, scan_fields_at, email_harvested_at"
 _scan_ready = False
-_scan_cursor = 0   # backlog id cursor (lead ids are monotonic; restart rescans only unscanned rows)
+_scan_cursor = None   # backlog id cursor (lead ids are UUIDs; ordered by id, restart rescans only unscanned rows)
 
 # Per-lead fetch ceiling -- wa_fetch_html_free has its own 15s timeout per attempt
 # (2 attempts = up to 32s); this outer ceiling is a belt-and-suspenders backstop.
@@ -389,13 +389,14 @@ def _claim_backlog_sync(db: Client, chunk_size: int) -> list[dict]:
             .is_("scan_fields_at", "null")
             .not_.is_("website", "null")
             .neq("website", "")
-            .gt("id", _scan_cursor)
             .order("id")
             .limit(chunk_size)
-            .execute()
-        ).data or []
+        )
+        if _scan_cursor is not None:
+            cands = cands.gt("id", _scan_cursor)
+        cands = (cands.execute()).data or []
         if not cands:
-            _scan_cursor = 0   # exhausted (or only newer leads left) -> restart from the top next time
+            _scan_cursor = None  # exhausted (or only newer leads left) -> restart from the top next time
             return []
         _scan_cursor = max(r["id"] for r in cands)
         ids = [r["id"] for r in cands]
