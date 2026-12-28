@@ -8,7 +8,7 @@
 -- (stuck_age_h, oldest_stuck_row_age_h) now also read from stage_at.
 -- Apply, then: SELECT public.refresh_pipeline_batch_progress();
 
-CREATE OR REPLACE VIEW, same columns).
+-- CREATE OR REPLACE VIEW, same columns).
 -- email_provider='unknown' (and catch_all/role/etc) is a TERMINAL TrueList verdict, not pending:
 -- a row counts as provider-classified when email_provider IS NOT NULL. Only NULL = still pending.
 -- Rows with no (blank/whitespace) email are excluded from clean/validate/classify via has_email.
