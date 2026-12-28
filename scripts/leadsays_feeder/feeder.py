@@ -311,8 +311,12 @@ def main():
         if order >= 6 and any(v["state"] != "done" and v.get("order", 99) < 6 for v in m["files"].values()):
             break  # LinkedIn / PDL only after all earlier folders are fully processed
         files = list_dir(s, folder)
-        new = [p for p in files if m["files"].get(p, {}).get("state") is None
-               and norm(p) not in ledger]
+        # state "new" = reset for re-fetch (e.g. email-recovery re-feed): bypasses the ledger
+        # and goes first. Safe because the ingest fills blank emails on fingerprint conflict
+        # and never overwrites a populated one.
+        refeed = [p for p in files if m["files"].get(p, {}).get("state") == "new"]
+        new = refeed + [p for p in files if m["files"].get(p, {}).get("state") is None
+                        and norm(p) not in ledger]
         for p in files:  # record already-ingested files so they are never retried
             if p not in m["files"] and norm(p) in ledger:
                 m["files"][p] = {"state": "done", "order": order, "note": "in leads.source_file"}
@@ -330,9 +334,14 @@ def main():
             except Exception as ex:
                 log(f"download failed {p}: {type(ex).__name__} {str(ex)[:100]}")
                 continue
+            prev = m["files"].get(p, {})
             m["files"][p] = {"state": "downloaded", "relpath": p, "local": local, "order": order,
                              "bytes": size, "next_chunk": 0,
                              "downloaded_at": datetime.now(timezone.utc).isoformat()}
+            if prev.get("state") == "new":  # keep audit trail of the reset
+                m["files"][p].update({k: prev[k] for k in ("refeed_reset_at", "prior_imported", "prior_finished_at")
+                                      if k in prev})
+                m["files"][p]["refeed"] = True
             got += 1
             save_manifest(m)
             log(f"downloaded {p} ({size / 1e6:.1f} MB)")
