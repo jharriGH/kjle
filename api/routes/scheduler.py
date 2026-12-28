@@ -97,7 +97,9 @@ EMAIL_CLEAN_RETRY_BACKOFF  = 3.0    # seconds to wait on 429
 # then 90d-old 'unknown' re-validation top-up. Override via admin_settings
 # key email_clean_daily_cap. Truelist hard cap is 1 request/sec -> every
 # submission chunk is spaced >= EMAIL_CLEAN_SUBMIT_MIN_INTERVAL_S apart.
-EMAIL_CLEAN_DAILY_CAP_DEFAULT      = 50_000
+# Ramp 2026-12-28: 50k -> 75k/night (next step 100k). Pacing below keeps submissions
+# under the TrueList rate limiter (>=1s between submissions, 429 backoff in poll).
+EMAIL_CLEAN_DAILY_CAP_DEFAULT      = 75_000
 EMAIL_CLEAN_SUBMIT_MIN_INTERVAL_S  = 1.0
 
 # Website audit nightly — free httpx path, no Firecrawl cost
@@ -1132,7 +1134,7 @@ async def job_email_clean_nightly() -> dict:
 
     daily_cap      = max(1, _get_int("email_clean_daily_cap", EMAIL_CLEAN_DAILY_CAP_DEFAULT))
     batch_size     = max(1, min(_get_int("email_clean_batch_size_emails", 25_000), 250_000, daily_cap))
-    # Default enough batches to reach the daily cap (50k / 25k = 2); admin_settings may still override.
+    # Default enough batches to reach the daily cap (75k / 25k = 3); admin_settings may still override.
     default_batches = max(1, -(-daily_cap // batch_size))
     max_batches    = max(1, min(_get_int("email_clean_max_batches_per_night", default_batches), 50))
     reval_enabled  = _get_bool("email_revalidation_enabled", True)

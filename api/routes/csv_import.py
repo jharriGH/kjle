@@ -234,6 +234,9 @@ def _fill_blank_fields(db, candidates: Dict[str, dict]) -> int:
                 continue
             if "email" in patch:
                 patch["contactable"] = True
+            # stage-entry marker: the pipeline-integrity watchdog measures staleness from
+            # updated_at, so a just-backfilled old lead is not flagged as stalled.
+            patch["updated_at"] = datetime.now(timezone.utc).isoformat()
             try:
                 q = db.table("leads").update(patch).eq("id", ex["id"])
                 if "email" in patch:

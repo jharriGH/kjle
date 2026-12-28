@@ -418,6 +418,149 @@ def _email_yield_digest_section(ey: dict) -> str:
     return f"\nIngestion Email Capture (24h): {label} - {ey.get('detail')}\n"
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Email-recovery progress watchdog (job_health row 'email_recovery_health')
+# ─────────────────────────────────────────────────────────────────────────────
+
+RECOVERY_JOB_KEY          = "email_recovery_health"
+RECOVERY_SNAPSHOT_KEY     = "email_recovery_snapshots"   # admin_settings JSON: [{ts, count}]
+RECOVERY_ACTIVE_KEY       = "email_recovery_refeed_active"  # admin_settings: "false" ends check (b)
+RECOVERY_THROUGHPUT_MIN   = 50     # cleaned in last 28h below this == ~0
+RECOVERY_WINDOW_H         = 28
+RECOVERY_BASELINE_MIN_H   = 20     # baseline snapshot must be at least this old
+RECOVERY_CHECK_EVERY_H    = 6      # throttle when called from the hourly watchdog
+
+
+def _admin_get(db, key: str, default=None):
+    try:
+        r = db.table("admin_settings").select("value").eq("key", key).limit(1).execute()
+        rows = r.data or []
+        return rows[0].get("value") if rows else default
+    except Exception as e:
+        logger.warning(f"[watchdog] admin_settings read {key} failed: {e}")
+        return default
+
+
+def _admin_put(db, key: str, value: str) -> None:
+    db.table("admin_settings").upsert(
+        {"key": key, "value": value, "updated_at": datetime.now(timezone.utc).isoformat()},
+        on_conflict="key").execute()
+
+
+def evaluate_email_recovery(throughput: int, backlog: int, recovered: Optional[int],
+                            refeed_active: bool) -> tuple:
+    """Pure decision logic. Returns (status, reasons).
+    (a) stalled cleaning: throughput ~0 over 28h while an uncleaned backlog exists.
+    (b) flatlined recovery: no emails backfilled vs the ~24h-old baseline while the
+        re-feed is still in progress. recovered=None -> no baseline yet (never red on b)."""
+    reasons = []
+    if throughput < RECOVERY_THROUGHPUT_MIN and backlog > 0:
+        reasons.append("cleaning stalled")
+    if refeed_active and recovered is not None and recovered <= 0:
+        reasons.append("recovery flatlined")
+    return ("red" if reasons else "healthy"), reasons
+
+
+def check_email_recovery_health(db, force: bool = True, now: Optional[datetime] = None) -> dict:
+    """Upserts job_health 'email_recovery_health'. Pure DB counts, no external calls.
+    Throughput = leads with email_cleaned_at in the last 28h. Backlog = active leads with
+    an email and email_cleaned_at IS NULL. Recovered = growth, since a ~24h-old baseline,
+    in the number of leads (created before the baseline) that now carry an email."""
+    from datetime import timedelta
+    import json as _json
+
+    now = now or datetime.now(timezone.utc)
+    out = {"job_key": RECOVERY_JOB_KEY, "status": "unknown", "throughput": None,
+           "backlog": None, "recovered_24h": None, "detail": "", "transitioned_red": False,
+           "skipped": False}
+
+    prior = {}
+    try:
+        pr = (db.table("job_health").select("status,last_checked_at").eq("job_key", RECOVERY_JOB_KEY)
+              .limit(1).execute().data or [])
+        prior = pr[0] if pr else {}
+    except Exception as e:
+        logger.warning(f"[watchdog] email_recovery_health prior read failed: {e}")
+    if not force:
+        last = _parse_ts(prior.get("last_checked_at"))
+        if last and (now - last) < timedelta(hours=RECOVERY_CHECK_EVERY_H):
+            out.update(status=prior.get("status") or "unknown", skipped=True, detail="throttled")
+            return out
+
+    try:
+        try:
+            from ..database import get_db_batch
+            cdb = get_db_batch()
+        except Exception:
+            cdb = db
+
+        def _cnt(q):
+            return q.limit(1).execute().count or 0
+
+        since = (now - timedelta(hours=RECOVERY_WINDOW_H)).isoformat()
+        throughput = _cnt(cdb.table("leads").select("id", count="exact").gte("email_cleaned_at", since))
+        backlog = _cnt(cdb.table("leads").select("id", count="exact").eq("is_active", True)
+                       .not_.is_("email", "null").neq("email", "").is_("email_cleaned_at", "null"))
+
+        history = []
+        try:
+            history = _json.loads(_admin_get(db, RECOVERY_SNAPSHOT_KEY, "[]") or "[]")
+        except Exception:
+            history = []
+        baseline = None
+        for h in sorted(history, key=lambda x: x.get("ts", ""), reverse=True):
+            t = _parse_ts(h.get("ts"))
+            if t and (now - t) >= timedelta(hours=RECOVERY_BASELINE_MIN_H):
+                baseline = (t, int(h.get("count") or 0))
+                break
+        recovered = None
+        if baseline:
+            cur = _cnt(cdb.table("leads").select("id", count="exact").lt("created_at", baseline[0].isoformat())
+                       .not_.is_("email", "null").neq("email", ""))
+            recovered = cur - baseline[1]
+        stamps = [t for t in (_parse_ts(h.get("ts")) for h in history) if t]
+        if not stamps or (now - max(stamps)) >= timedelta(hours=RECOVERY_BASELINE_MIN_H):
+            cnt_now = _cnt(cdb.table("leads").select("id", count="exact").lt("created_at", now.isoformat())
+                           .not_.is_("email", "null").neq("email", ""))
+            history.append({"ts": now.isoformat(), "count": cnt_now})
+            try:
+                _admin_put(db, RECOVERY_SNAPSHOT_KEY, _json.dumps(history[-8:]))
+            except Exception as e:
+                logger.warning(f"[watchdog] recovery snapshot write failed: {e}")
+
+        active = str(_admin_get(db, RECOVERY_ACTIVE_KEY, "true")).strip().lower() in ("true", "1", "yes")
+        status, reasons = evaluate_email_recovery(throughput, backlog, recovered, active)
+        rec_txt = "baseline-pending" if recovered is None else str(recovered)
+        detail = (f"clean_throughput_last_{RECOVERY_WINDOW_H}h={throughput} uncleaned_backlog={backlog} "
+                  f"emails_recovered_24h={rec_txt}")
+        if reasons:
+            detail += " | " + "; ".join(reasons)
+        out.update(status=status, throughput=throughput, backlog=backlog,
+                   recovered_24h=recovered, detail=detail)
+    except Exception as e:
+        logger.error(f"[watchdog] email_recovery_health count failed: {e}")
+        out.update(status="unknown", detail=f"check_error: {str(e)[:200]}")
+        return out
+
+    out["transitioned_red"] = out["status"] == "red" and prior.get("status") != "red"
+    try:
+        ts = now.isoformat()
+        db.table("job_health").upsert({
+            "job_key": RECOVERY_JOB_KEY, "display_name": "Email Recovery - Clean + Backfill Progress",
+            "category": "ingestion", "enabled": True, "status": out["status"],
+            "detail": out["detail"], "last_checked_at": ts, "updated_at": ts,
+        }, on_conflict="job_key").execute()
+    except Exception as e:
+        logger.error(f"[watchdog] email_recovery_health job_health upsert failed: {e}")
+        out["detail"] += f" (job_health write failed: {str(e)[:120]})"
+    return out
+
+
+def _recovery_digest_section(er: dict) -> str:
+    label = {"red": "RED", "healthy": "GREEN"}.get(er.get("status"), "UNKNOWN")
+    return f"\nEmail Recovery: {label} - {er.get('detail')}\n"
+
+
 def _integrity_digest_section(stalled: list) -> str:
     if not stalled:
         return "\nPipeline Integrity (per batch): GREEN - no stalled batches\n"
@@ -464,6 +607,7 @@ async def run_watchdog(digest: bool = False) -> dict:
     db = get_db()
 
     email_yield  = check_ingestion_email_yield(db)
+    recovery     = check_email_recovery_health(db, force=digest)
     result       = compute_health()
     overall      = result["overall"]
     red_count    = result["red_count"]
@@ -535,6 +679,21 @@ async def run_watchdog(digest: bool = False) -> dict:
         )
         emails_sent.append({"type": "email_yield_alert", "ok": res.get("ok"), "id": res.get("id")})
 
+    # ALERT: email recovery stalled / flatlined (email only, NOT SMS)
+    if recovery.get("transitioned_red"):
+        res = await send_email(
+            to=ALERT_RECIPIENT,
+            subject="\U0001f534 KJLE ALERT: email recovery stalled",
+            body_text=(
+                "KJLE email recovery is RED: "
+                f"{recovery['detail']}.\n"
+                "Either nightly TrueList cleaning stopped with a backlog remaining, or the "
+                "Dec re-feed is no longer backfilling emails. Check scheduler status "
+                "(email_clean_nightly / poll_batches) and the feeder."
+            ),
+        )
+        emails_sent.append({"type": "email_recovery_alert", "ok": res.get("ok"), "id": res.get("id")})
+
     # DIGEST: always send when digest=True
     if digest:
         stage_n = result["stage_numbers"]
@@ -553,6 +712,7 @@ async def run_watchdog(digest: bool = False) -> dict:
             f"  send_ready         : {stage_n['send_ready']}\n"
             + _integrity_digest_section(result.get("integrity_stalled") or [])
             + _email_yield_digest_section(email_yield)
+            + _recovery_digest_section(recovery)
             + _provider_niche_digest_section(db)
         )
         res = await send_email(
@@ -575,6 +735,7 @@ async def run_watchdog(digest: bool = False) -> dict:
     return {
         "result":      result,
         "email_yield": email_yield,
+        "email_recovery": recovery,
         "emails_sent": emails_sent,
         "alerted":     alerted,
     }
