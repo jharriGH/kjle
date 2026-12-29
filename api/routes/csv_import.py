@@ -3,8 +3,11 @@ KJLE — Prompt 27: CSV Management
 Route prefix handled in main.py: /kjle/v1
 """
 
+import base64
 import csv
+import gzip
 import hashlib
+import json
 import io
 import logging
 import os
@@ -32,7 +35,10 @@ router = APIRouter()
 
 _UPLOAD_TTL_SECONDS = 3600  # uploads unused for >1h are considered expired
 
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
+MAX_FILE_SIZE = 50 * 1024 * 1024  # 50MB
+# Staged payload is gzip+base64'd and split across rows of at most this many
+# chars so no single PostgREST request body gets large.
+_STAGE_CHUNK_CHARS = 1_000_000
 PREVIEW_ROWS = 5
 
 # ── Known lead fields ─────────────────────────────────────────────────────────
@@ -84,14 +90,39 @@ def _purge_expired_uploads(db) -> None:
         logger.warning(f"[csv-import] Could not purge expired uploads: {e}")
 
 
+def _chunk_id(upload_id: str, i: int) -> str:
+    return upload_id if i == 0 else f"{upload_id}~{i}"
+
+
 def _store_upload(db, upload_id: str, data: dict) -> None:
-    """Persist an upload to the shared Supabase store so any worker can read it."""
+    """Persist an upload to the shared Supabase store so any worker can read it.
+
+    The payload is JSON -> gzip -> base64, split into <=1MB-char chunks stored
+    as separate csv_uploads rows (chunk 0 keeps the bare upload_id and carries
+    the chunk count; others use "<upload_id>~<n>"). Legacy uncompressed rows
+    (payload dict with "rows") are still read by _fetch_upload.
+    """
     _purge_expired_uploads(db)
-    db.table("csv_uploads").insert({
-        "upload_id":  upload_id,
-        "payload":    data,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }).execute()
+    blob = base64.b64encode(
+        gzip.compress(json.dumps(data, separators=(",", ":")).encode("utf-8"), 6)
+    ).decode("ascii")
+    parts = [blob[i:i + _STAGE_CHUNK_CHARS] for i in range(0, len(blob), _STAGE_CHUNK_CHARS)] or [""]
+    now = datetime.now(timezone.utc).isoformat()
+    written = []
+    try:
+        # write extra chunks first, head row last (head presence == complete)
+        for i in range(len(parts) - 1, -1, -1):
+            payload = {"_gz": 1, "n": len(parts), "i": i, "data": parts[i]}
+            db.table("csv_uploads").insert({
+                "upload_id": _chunk_id(upload_id, i), "payload": payload, "created_at": now,
+            }).execute()
+            written.append(_chunk_id(upload_id, i))
+    except Exception:
+        try:
+            db.table("csv_uploads").delete().in_("upload_id", written).execute()
+        except Exception:
+            pass
+        raise
 
 
 def _fetch_upload(db, upload_id: str) -> Optional[dict]:
@@ -104,12 +135,30 @@ def _fetch_upload(db, upload_id: str) -> Optional[dict]:
     )
     if not res.data:
         return None
-    return res.data[0].get("payload")
+    head = res.data[0].get("payload")
+    if not (isinstance(head, dict) and head.get("_gz")):
+        return head  # legacy uncompressed row
+    n = int(head.get("n", 1))
+    parts = {0: head.get("data", "")}
+    if n > 1:
+        ids = [_chunk_id(upload_id, i) for i in range(1, n)]
+        r2 = db.table("csv_uploads").select("upload_id,payload").in_("upload_id", ids).execute()
+        for row in (r2.data or []):
+            pl = row.get("payload") or {}
+            parts[int(pl.get("i", 0))] = pl.get("data", "")
+        if len(parts) != n:
+            return None  # partially purged/expired
+    blob = "".join(parts[i] for i in range(n))
+    return json.loads(gzip.decompress(base64.b64decode(blob)).decode("utf-8"))
 
 
 def _delete_upload(db, upload_id: str) -> bool:
-    """Remove an upload row from the shared store. Returns True if a row existed."""
+    """Remove an upload (all chunk rows) from the shared store. True if a row existed."""
     res = db.table("csv_uploads").delete().eq("upload_id", upload_id).execute()
+    try:
+        db.table("csv_uploads").delete().like("upload_id", f"{upload_id}~%").execute()
+    except Exception as e:
+        logger.warning(f"[csv-import] chunk cleanup failed for {upload_id}: {e}")
     return bool(res.data)
 
 
@@ -277,7 +326,7 @@ async def upload_csv(file: UploadFile = File(...), db=Depends(get_db)):
     content = await file.read()
 
     if len(content) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="File exceeds 10MB limit.")
+        raise HTTPException(status_code=413, detail="File exceeds 50MB limit.")
 
     if not content.strip():
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
