@@ -91,7 +91,8 @@ def _purge_expired_uploads(db) -> None:
 
 
 def _chunk_id(upload_id: str, i: int) -> str:
-    return upload_id if i == 0 else f"{upload_id}~{i}"
+    # csv_uploads.upload_id is a uuid column: derive deterministic child uuids
+    return upload_id if i == 0 else str(uuid.uuid5(uuid.UUID(upload_id), str(i)))
 
 
 def _store_upload(db, upload_id: str, data: dict) -> None:
@@ -99,7 +100,7 @@ def _store_upload(db, upload_id: str, data: dict) -> None:
 
     The payload is JSON -> gzip -> base64, split into <=1MB-char chunks stored
     as separate csv_uploads rows (chunk 0 keeps the bare upload_id and carries
-    the chunk count; others use "<upload_id>~<n>"). Legacy uncompressed rows
+    the chunk count; others use a uuid5 derived from upload_id + n). Legacy uncompressed rows
     (payload dict with "rows") are still read by _fetch_upload.
     """
     _purge_expired_uploads(db)
@@ -154,11 +155,22 @@ def _fetch_upload(db, upload_id: str) -> Optional[dict]:
 
 def _delete_upload(db, upload_id: str) -> bool:
     """Remove an upload (all chunk rows) from the shared store. True if a row existed."""
-    res = db.table("csv_uploads").delete().eq("upload_id", upload_id).execute()
+    n = 1
     try:
-        db.table("csv_uploads").delete().like("upload_id", f"{upload_id}~%").execute()
+        head = db.table("csv_uploads").select("payload").eq("upload_id", upload_id).execute()
+        pl = head.data[0].get("payload") if head.data else None
+        if isinstance(pl, dict) and pl.get("_gz"):
+            n = int(pl.get("n", 1))
     except Exception as e:
-        logger.warning(f"[csv-import] chunk cleanup failed for {upload_id}: {e}")
+        logger.warning(f"[csv-import] could not read chunk count for {upload_id}: {e}")
+    if n > 1:
+        try:
+            db.table("csv_uploads").delete().in_(
+                "upload_id", [_chunk_id(upload_id, i) for i in range(1, n)]
+            ).execute()
+        except Exception as e:
+            logger.warning(f"[csv-import] chunk cleanup failed for {upload_id}: {e}")
+    res = db.table("csv_uploads").delete().eq("upload_id", upload_id).execute()
     return bool(res.data)
 
 
