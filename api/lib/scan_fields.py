@@ -76,30 +76,25 @@ def extract_email(html: str, site_host: str) -> Optional[str]:
     return _pick_email(cands, site_host)
 
 
-_WA_NUM = re.compile(
-    r"(?:https?:)?//(?:wa\.me/\+?(\d{7,15})|(?:api|web)\.whatsapp\.com/send/?\?[^\"'\s>]*?phone=\+?(\d{7,15}))", re.I)
-_WA_NUM_SCHEME = re.compile(r"whatsapp://send\?[^\"'\s>]*?phone=\+?(\d{7,15})", re.I)
-_WA_LINK = re.compile(r"(?:https?:)?//wa\.link/([A-Za-z0-9]+)", re.I)
-_WA_WIDGET = re.compile(
-    r"click[\s\-_]*to[\s\-_]*chat|whatsapp[\s\-_]*(?:chat|widget|button|float)|joinchat|"
-    r"wa[-_]chat[-_]widget|getbutton\.io|elfsight[^\"']{0,80}whatsapp|wati\.io|"
-    r"class=\"[^\"]*(?:ctc[-_]|whatsapp)[^\"]*\"", re.I)
+# Phone-carrying WhatsApp signals ONLY (KJ Routerz spec, Brain card 8449). Same regexes as
+# kj-routerz fingerprints.json id "whatsapp_link". Not stored: widget-only markers, wa.link
+# short links, wa.me/message/<code>, chat.whatsapp.com invites, tel: links, whatsapp:// scheme.
+_WA_ME = re.compile(r"(?:^|[/.])wa\.me/\+?(\d{7,15})\b", re.I)
+_WA_SEND = re.compile(
+    r"(?:api|web)\.whatsapp\.com/send/?\?(?:[^\"'\s#]*&)?phone=(?:\+|%2B)?(\d{7,15})\b", re.I)
 
 
 def extract_whatsapp(html: str) -> Optional[str]:
-    h = _html.unescape(html)
-    m = _WA_NUM.search(h)
-    if m:
-        return f"https://wa.me/{m.group(1) or m.group(2)}"
-    m = _WA_NUM_SCHEME.search(h)
-    if m:
-        return f"https://wa.me/{m.group(1)}"
-    m = _WA_LINK.search(h)
-    if m:
-        return f"https://wa.link/{m.group(1)}"
-    if re.search(r"wa\.me/|api\.whatsapp\.com|web\.whatsapp\.com|whatsapp://", h, re.I) or _WA_WIDGET.search(h):
-        return "widget"
-    return None
+    """Return https://wa.me/<digits> for the first phone-carrying WhatsApp link, else None."""
+    h = _html.unescape(html).replace("\\/", "/")  # JSON-escaped slashes in widget config
+    m = _WA_ME.search(h) or _WA_SEND.search(h)
+    return f"https://wa.me/{m.group(1)}" if m else None
+
+
+def whatsapp_e164(v: Optional[str]) -> Optional[str]:
+    """Stored value -> +E.164, or None if it does not carry a phone number."""
+    m = re.fullmatch(r"https://wa\.me/(\d{7,15})", (v or "").strip())
+    return f"+{m.group(1)}" if m else None
 
 
 _MME = re.compile(r"(?:https?:)?//(?:www\.)?m\.me/([A-Za-z0-9._\-]{3,})", re.I)

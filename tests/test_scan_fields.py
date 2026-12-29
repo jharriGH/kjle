@@ -19,8 +19,16 @@ def test_email_text_fallback_and_none():
 def test_whatsapp_variants():
     assert sf.extract_whatsapp('<a href="https://wa.me/15551234567?text=hi">') == "https://wa.me/15551234567"
     assert sf.extract_whatsapp('<a href="https://api.whatsapp.com/send?phone=15551234567&text=x">') == "https://wa.me/15551234567"
-    assert sf.extract_whatsapp('<a href="https://wa.link/abc123">') == "https://wa.link/abc123"
-    assert sf.extract_whatsapp('<div class="whatsapp-chat-widget">') == "widget"
+    assert sf.extract_whatsapp('<a href="https://web.whatsapp.com/send?text=x&phone=%2B15551234567">') == "https://wa.me/15551234567"
+    assert sf.extract_whatsapp('{"url":"https:\\/\\/wa.me\\/+15551234567"}') == "https://wa.me/15551234567"
+    # non-phone signals are never stored
+    assert sf.extract_whatsapp('<a href="https://wa.link/abc123">') is None
+    assert sf.extract_whatsapp('<div class="whatsapp-chat-widget">') is None
+    assert sf.extract_whatsapp('<a href="https://wa.me/message/ABCDEF">') is None
+    assert sf.extract_whatsapp('<a href="https://chat.whatsapp.com/Abc123">') is None
+    assert sf.extract_whatsapp('<a href="tel:+15551234567">WhatsApp us</a>') is None
+    assert sf.whatsapp_e164("https://wa.me/15551234567") == "+15551234567"
+    assert sf.whatsapp_e164("widget") is None and sf.whatsapp_e164("https://wa.link/x") is None
     assert sf.extract_whatsapp("<p>hello</p>") is None
 
 
