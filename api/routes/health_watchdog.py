@@ -491,6 +491,9 @@ RECOVERY_THROUGHPUT_MIN   = 50     # cleaned in last 28h below this == ~0
 RECOVERY_WINDOW_H         = 28
 RECOVERY_BASELINE_MIN_H   = 20     # baseline snapshot must be at least this old
 RECOVERY_CHECK_EVERY_H    = 6      # throttle when called from the hourly watchdog
+RECOVERY_BACKLOG_KEY      = "email_recovery_backlog_history"  # admin_settings JSON: [{ts, backlog}] one per day
+RECOVERY_GROWTH_DAYS      = 2      # RED after this many consecutive daily backlog increases
+RECOVERY_BACKLOG_MIN_H    = 20     # min spacing between daily backlog samples
 
 
 def _admin_get(db, key: str, default=None):
@@ -509,8 +512,20 @@ def _admin_put(db, key: str, value: str) -> None:
         on_conflict="key").execute()
 
 
+def backlog_growth_streak(samples: list) -> int:
+    """Consecutive strict increases at the tail of a chronological list of daily
+    backlog samples. [10, 20, 30] -> 2; [10, 20, 15] -> 0."""
+    n = 0
+    for i in range(len(samples) - 1, 0, -1):
+        if samples[i] > samples[i - 1]:
+            n += 1
+        else:
+            break
+    return n
+
+
 def evaluate_email_recovery(throughput: int, backlog: int, recovered: Optional[int],
-                            refeed_active: bool) -> tuple:
+                            refeed_active: bool, growth_streak: int = 0) -> tuple:
     """Pure decision logic. Returns (status, reasons).
     (a) stalled cleaning: throughput ~0 over 28h while an uncleaned backlog exists.
     (b) flatlined recovery: no emails backfilled vs the ~24h-old baseline while the
@@ -520,6 +535,8 @@ def evaluate_email_recovery(throughput: int, backlog: int, recovered: Optional[i
         reasons.append("cleaning stalled")
     if refeed_active and recovered is not None and recovered <= 0:
         reasons.append("recovery flatlined")
+    if refeed_active and growth_streak >= RECOVERY_GROWTH_DAYS:
+        reasons.append(f"backlog growing {growth_streak} consecutive daily checks")
     return ("red" if reasons else "healthy"), reasons
 
 
@@ -538,7 +555,7 @@ def check_email_recovery_health(db, force: bool = True, now: Optional[datetime] 
 
     prior = {}
     try:
-        pr = (db.table("job_health").select("status,last_checked_at").eq("job_key", RECOVERY_JOB_KEY)
+        pr = (db.table("job_health").select("status,detail,last_checked_at").eq("job_key", RECOVERY_JOB_KEY)
               .limit(1).execute().data or [])
         prior = pr[0] if pr else {}
     except Exception as e:
@@ -591,7 +608,27 @@ def check_email_recovery_health(db, force: bool = True, now: Optional[datetime] 
                 logger.warning(f"[watchdog] recovery snapshot write failed: {e}")
 
         active = str(_admin_get(db, RECOVERY_ACTIVE_KEY, "true")).strip().lower() in ("true", "1", "yes")
-        status, reasons = evaluate_email_recovery(throughput, backlog, recovered, active)
+
+        # Daily backlog samples -> consecutive-growth streak (backlog outpacing cleaning).
+        bl_hist = []
+        try:
+            bl_hist = _json.loads(_admin_get(db, RECOVERY_BACKLOG_KEY, "[]") or "[]")
+            if not isinstance(bl_hist, list):
+                bl_hist = []
+        except Exception:
+            bl_hist = []
+        bl_stamps = [t for t in (_parse_ts(h.get("ts")) for h in bl_hist) if t]
+        if not bl_stamps or (now - max(bl_stamps)) >= timedelta(hours=RECOVERY_BACKLOG_MIN_H):
+            bl_hist.append({"ts": now.isoformat(), "backlog": backlog})
+            bl_hist = bl_hist[-8:]
+            try:
+                _admin_put(db, RECOVERY_BACKLOG_KEY, _json.dumps(bl_hist))
+            except Exception as e:
+                logger.warning(f"[watchdog] backlog history write failed: {e}")
+        samples = [int(h.get("backlog") or 0) for h in sorted(bl_hist, key=lambda x: x.get("ts", ""))]
+        growth = backlog_growth_streak(samples)
+
+        status, reasons = evaluate_email_recovery(throughput, backlog, recovered, active, growth)
         rec_txt = "baseline-pending" if recovered is None else str(recovered)
         detail = (f"clean_throughput_last_{RECOVERY_WINDOW_H}h={throughput} uncleaned_backlog={backlog} "
                   f"emails_recovered_24h={rec_txt}")
@@ -605,6 +642,10 @@ def check_email_recovery_health(db, force: bool = True, now: Optional[datetime] 
         return out
 
     out["transitioned_red"] = out["status"] == "red" and prior.get("status") != "red"
+    # Growth reason newly appearing while already red for another reason must still alert.
+    if (out["status"] == "red" and "backlog growing" in out["detail"]
+            and "backlog growing" not in str(prior.get("detail") or "")):
+        out["transitioned_red"] = True
     try:
         ts = now.isoformat()
         db.table("job_health").upsert({
@@ -746,12 +787,13 @@ async def run_watchdog(digest: bool = False) -> dict:
     if recovery.get("transitioned_red"):
         res = await send_email(
             to=ALERT_RECIPIENT,
-            subject="\U0001f534 KJLE ALERT: email recovery stalled",
+            subject="\U0001f534 KJLE ALERT: email recovery stalled or backlog growing",
             body_text=(
                 "KJLE email recovery is RED: "
                 f"{recovery['detail']}.\n"
                 "Either nightly TrueList cleaning stopped with a backlog remaining, or the "
-                "Dec re-feed is no longer backfilling emails. Check scheduler status "
+                "Dec re-feed is no longer backfilling emails, or the uncleaned backlog has grown "
+                "for 2+ consecutive daily checks (recovery outpacing cleaning). Check scheduler status "
                 "(email_clean_nightly / poll_batches) and the feeder."
             ),
         )

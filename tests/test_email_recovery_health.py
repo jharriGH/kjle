@@ -81,3 +81,14 @@ def test_check_flatline_red_and_first_run_baseline_pending():
     assert out["status"] == "healthy" and out["recovered_24h"] is None
     assert "baseline-pending" in out["detail"]
     assert any(t == "admin_settings" for t, _ in db.upserts)
+
+
+def test_backlog_growth_streak_and_red():
+    from api.routes.health_watchdog import backlog_growth_streak
+    assert backlog_growth_streak([10, 20, 30]) == 2
+    assert backlog_growth_streak([10, 20, 15]) == 0
+    assert backlog_growth_streak([30]) == 0
+    assert evaluate_email_recovery(70_000, 10, 500, True, 2) == (
+        "red", ["backlog growing 2 consecutive daily checks"])
+    assert evaluate_email_recovery(70_000, 10, 500, True, 1)[0] == "healthy"
+    assert evaluate_email_recovery(70_000, 10, 500, False, 3)[0] == "healthy"
