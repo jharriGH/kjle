@@ -14,6 +14,7 @@ Alert and restart are both rate-limited to 1/hour/job via
 last_alert_at and last_auto_action columns.
 """
 
+import json
 import logging
 import os
 import subprocess
@@ -325,10 +326,15 @@ def probe_chatbot_reaudit(conn, row: dict) -> dict:
     }
 
 
+# kjle-scan-daemon was migrated to VPS2 on 2026-12-30. Check it there, never VPS1.
+_SCAN_DAEMON_VPS2 = "root@23.254.178.181"
+
+
 def probe_scan_daemon(conn, row: dict) -> dict:
     """
     Unhealthy when: kjle-scan-daemon is not active, OR queued_total>0 and
     last_output_at is older than 3*stall_minutes (default stall_minutes=5 → 15min).
+    Scanner migrated to VPS2 (23.254.178.181) 2026-12-30 — check is-active via SSH.
     """
     stall_min = int(row.get("stall_minutes") or 5)
 
@@ -336,13 +342,14 @@ def probe_scan_daemon(conn, row: dict) -> dict:
     unit_state  = "unknown"
     try:
         result = subprocess.run(
-            ["systemctl", "is-active", "kjle-scan-daemon"],
-            capture_output=True, text=True, timeout=10,
+            ["ssh", "-o", "StrictHostKeyChecking=no",
+             _SCAN_DAEMON_VPS2, "systemctl", "is-active", "kjle-scan-daemon"],
+            capture_output=True, text=True, timeout=20,
         )
         unit_state  = result.stdout.strip()
         unit_active = unit_state == "active"
     except Exception as e:
-        log.warning(f"systemctl is-active kjle-scan-daemon: {e}")
+        log.warning(f"ssh VPS2 is-active kjle-scan-daemon: {e}")
 
     with conn.cursor() as cur:
         cur.execute("""
@@ -560,10 +567,19 @@ def run_api_health_probes(conn, now):
 
 # ── Systemd unit restart (rate-limited to 1/hour) ─────────────────────────────
 
+# Units that live on a remote host — NEVER restart these on VPS1.
+_NO_LOCAL_RESTART = frozenset({"kjle-scan-daemon"})
+
+
 def maybe_restart(row: dict, conn) -> str | None:
     unit = (row.get("systemd_unit") or "").strip()
     if not unit:
         return None
+
+    if unit in _NO_LOCAL_RESTART:
+        note = f"restart skipped: {unit} migrated to VPS2 ({_SCAN_DAEMON_VPS2}), not restarting on VPS1"
+        log.info(f"[heartbeat] {note}")
+        return note
 
     secs = seconds_since(row.get("last_auto_action"))
     if secs is not None and secs < 3600:
@@ -685,6 +701,63 @@ def probe_key_liveness():
     open(marker, "w").close()
 
 
+# ── AVA bridge health probe (debounced — alerts only on state transition) ───
+
+AVA_BRIDGE_HEALTH_URL = "http://127.0.0.1:8089/health"
+AVA_BRIDGE_STATE_FILE = "/tmp/kjle-ava-bridge-state.json"
+
+
+def probe_ava_bridge_health() -> str:
+    """
+    GET AVA_BRIDGE_HEALTH_URL every heartbeat tick (~15 min).
+    PASS = HTTP 200 and body contains "status":"ok".
+    State persisted in AVA_BRIDGE_STATE_FILE so Jim is alerted only on
+    the DOWN transition and the recovery transition — never every tick.
+    """
+    try:
+        r = httpx.get(AVA_BRIDGE_HEALTH_URL, timeout=5.0)
+        body_ok = r.status_code == 200 and '"status":"ok"' in r.text.replace(" ", "")
+        detail = f"HTTP {r.status_code}" if body_ok else f"HTTP {r.status_code} body={r.text[:150]!r}"
+    except Exception as e:
+        body_ok = False
+        detail = f"exception: {str(e)[:200]}"
+
+    new_state = "ok" if body_ok else "down"
+
+    prev_state = "ok"
+    if os.path.exists(AVA_BRIDGE_STATE_FILE):
+        try:
+            with open(AVA_BRIDGE_STATE_FILE) as f:
+                prev_state = json.load(f).get("state", "ok")
+        except Exception:
+            prev_state = "ok"
+
+    log.info(f"  ava_bridge: {new_state}  {detail}")
+
+    if new_state != prev_state:
+        if new_state == "down":
+            msg = (
+                "AVA BRIDGE DOWN — ava-proxy :8089 health check failed on racknerd; "
+                "telehealth warm-path dials are failing"
+            )
+            brain_notify(msg, severity="critical")
+            brain_log_entry(f"heartbeat alert: {msg} ({detail})", tags=["heartbeat", "ava_bridge", "down"])
+            print("[HB] ALERT sent: ava_bridge is DOWN")
+        else:
+            msg = "AVA BRIDGE RECOVERED — ava-proxy :8089 health check is passing again on racknerd"
+            brain_notify(msg, severity="info")
+            brain_log_entry(f"heartbeat recovery: {msg}", tags=["heartbeat", "ava_bridge", "recovery"])
+            print("[HB] RECOVERY: ava_bridge back to ok")
+
+    try:
+        with open(AVA_BRIDGE_STATE_FILE, "w") as f:
+            json.dump({"state": new_state, "checked_at": now_utc().isoformat()}, f)
+    except Exception as e:
+        log.warning(f"ava_bridge state write failed: {e}")
+
+    return new_state
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
@@ -778,6 +851,14 @@ def main():
         probe_key_liveness()
     except Exception as e:
         log.error(f"probe_key_liveness raised: {e}", exc_info=True)
+
+    # AVA bridge health probe (every tick; alerts only on state transition)
+    try:
+        ava_status = probe_ava_bridge_health()
+        summary_parts.append(f"ava_bridge={ava_status}")
+    except Exception as e:
+        log.error(f"probe_ava_bridge_health raised: {e}", exc_info=True)
+        summary_parts.append("ava_bridge=probe_error")
 
     summary = ", ".join(summary_parts)
     log.info(f"=== job_heartbeat done: {summary} ===")
