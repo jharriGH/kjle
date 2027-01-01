@@ -568,7 +568,8 @@ def run_api_health_probes(conn, now):
 # ── Systemd unit restart (rate-limited to 1/hour) ─────────────────────────────
 
 # Units that live on a remote host — NEVER restart these on VPS1.
-_NO_LOCAL_RESTART = frozenset({"kjle-scan-daemon"})
+# kjle-scan-daemon + contactenginez-worker both migrated to VPS2 (23.254.178.181) 2026-12-30.
+_NO_LOCAL_RESTART = frozenset({"kjle-scan-daemon", "contactenginez-worker"})
 
 
 def maybe_restart(row: dict, conn) -> str | None:
@@ -577,7 +578,7 @@ def maybe_restart(row: dict, conn) -> str | None:
         return None
 
     if unit in _NO_LOCAL_RESTART:
-        note = f"restart skipped: {unit} migrated to VPS2 ({_SCAN_DAEMON_VPS2}), not restarting on VPS1"
+        note = f"restart skipped: {unit} runs on VPS2 (23.254.178.181), not restarting on VPS1"
         log.info(f"[heartbeat] {note}")
         return note
 
