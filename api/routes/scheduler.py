@@ -48,6 +48,10 @@ from .enrichment_email_clean import (
     poll_batch as ec_poll_batch,
     ingest_batch_result as ec_ingest_batch_result,
     _get_truelist_api_key as ec_get_truelist_api_key,
+    requeue_batch_leads as ec_requeue_batch_leads,
+    STUCK_RECOVERY_AFTER_H as EC_STUCK_RECOVERY_AFTER_H,
+    STUCK_FAIL_AFTER_H as EC_STUCK_FAIL_AFTER_H,
+    TERMINAL_FAILED_STATES as EC_TERMINAL_FAILED_STATES,
 )
 from .health_watchdog import run_watchdog as _hw_run_watchdog
 from .website_audit import (
@@ -1293,6 +1297,9 @@ async def job_email_clean_midday() -> dict:
     return await job_email_clean_nightly()
 
 
+EMAIL_CLEAN_POLL_BUDGET_S = 25 * 60  # leave headroom inside the 30-min poll interval
+
+
 async def job_email_clean_poll_batches() -> dict:
     """
     Poll all in-flight truelist_batches rows (status in pending/processing)
@@ -1344,11 +1351,43 @@ async def job_email_clean_poll_batches() -> dict:
     errors: list[dict] = []
     transient_skips: list[str] = []
 
-    for r in rows:
-        batch_id = r["id"]
+    recovered_failed: list[dict] = []
+    budget_deferred = 0
+    now_utc = datetime.now(timezone.utc)
+
+    def _age_h(row) -> float:
         try:
-            raw = await ec_poll_batch(api_key, batch_id)
+            ts = datetime.fromisoformat(str(row.get("submitted_at")).replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            return (now_utc - ts).total_seconds() / 3600.0
+        except Exception:
+            return 0.0
+
+    for r in rows:
+        # Wall-clock budget: stay inside the 30-min interval so runs never
+        # overlap/skip. Rows are oldest-first, so the backlog drains in order.
+        if time.monotonic() - t_start > EMAIL_CLEAN_POLL_BUDGET_S:
+            budget_deferred += 1
+            continue
+        batch_id = r["id"]
+        age_h = _age_h(r)
+        in_recovery = age_h >= EC_STUCK_RECOVERY_AFTER_H
+        try:
+            try:
+                raw = await ec_poll_batch(api_key, batch_id)
+            except ec_TruelistTransientError:
+                raise
+            except HTTPException as he:
+                # TrueList no longer knows this batch (404/410): results are gone.
+                if in_recovery and any(f"HTTP {c}" in str(he.detail) for c in (404, 410)):
+                    recovered_failed.append(ec_requeue_batch_leads(db, batch_id, f"poll {he.detail}"[:200]))
+                    continue
+                raise
             real_state = raw.get("batch_state")
+            if real_state in EC_TERMINAL_FAILED_STATES:
+                recovered_failed.append(ec_requeue_batch_leads(db, batch_id, f"truelist state={real_state}"))
+                continue
             db.table("truelist_batches").update({
                 "status":                    real_state,
                 "annotated_csv_url":         raw.get("annotated_csv_url"),
@@ -1366,9 +1405,23 @@ async def job_email_clean_poll_batches() -> dict:
             }).eq("id", batch_id).execute()
 
             if real_state == "completed":
-                summary = await ec_ingest_batch_result(db, api_key, batch_id)
+                try:
+                    summary = await ec_ingest_batch_result(db, api_key, batch_id)
+                except HTTPException as ie:
+                    # Result file unavailable/empty (NOT the 500 table-mismatch guard)
+                    # on a batch past the fail threshold: results are unrecoverable.
+                    if age_h >= EC_STUCK_FAIL_AFTER_H and ie.status_code in (409, 502):
+                        recovered_failed.append(ec_requeue_batch_leads(
+                            db, batch_id, f"results unavailable: {ie.detail}"[:200]))
+                        continue
+                    raise
                 ingest_summaries.append(summary)
                 ingested += 1
+            elif age_h >= EC_STUCK_FAIL_AFTER_H:
+                # pending/processing at TrueList for 5h+ -> genuinely stuck. Mark failed
+                # and release leads (results, if any arrive later, are discarded).
+                recovered_failed.append(ec_requeue_batch_leads(
+                    db, batch_id, f"stuck in {real_state} for {age_h:.1f}h"))
             else:
                 still_running += 1
         except ec_TruelistTransientError as e:
@@ -1384,7 +1437,8 @@ async def job_email_clean_poll_batches() -> dict:
     duration = time.monotonic() - t_start
     notes = (
         f"in_flight={len(rows)}, ingested={ingested}, still_running={still_running}, "
-        f"transient_skips={len(transient_skips)}, errors={len(errors)}"
+        f"transient_skips={len(transient_skips)}, errors={len(errors)}, "
+        f"auto_failed_requeued={len(recovered_failed)}, budget_deferred={budget_deferred}"
     )
     status = "success" if not errors else ("partial" if ingested > 0 else "failed")
     await _log_job(job_name, leads_processed=sum(s.get("leads_processed", 0) for s in ingest_summaries),
@@ -1396,6 +1450,8 @@ async def job_email_clean_poll_batches() -> dict:
         "ingested":        ingested,
         "still_running":   still_running,
         "transient_skips": transient_skips,
+        "auto_failed_requeued": recovered_failed,
+        "budget_deferred": budget_deferred,
         "errors":          errors,
         "summaries":       ingest_summaries,
         "duration_s":      round(duration, 2),

@@ -861,6 +861,41 @@ async def ingest_batch_result(
 # Stamp recovery — re-stamp leads by email match when a batch has 0 tagged leads
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Stuck-batch recovery thresholds (used by job_email_clean_poll_batches).
+# A batch older than STUCK_RECOVERY_AFTER_H that is still not ingested enters
+# recovery mode (forced re-poll + ingest). If TrueList still has not finished
+# it by STUCK_FAIL_AFTER_H it is declared failed and its leads re-queued. The
+# fail threshold is deliberately below the 6h leads_ingest heartbeat probe so
+# the batch self-heals before the daily digest can go RED.
+STUCK_RECOVERY_AFTER_H = 2
+STUCK_FAIL_AFTER_H = 5
+# Truelist terminal-failure batch states (anything that will never complete).
+TERMINAL_FAILED_STATES = {"failed", "error", "errored", "cancelled", "canceled", "expired", "stale"}
+
+
+def requeue_batch_leads(db, batch_id: str, reason: str) -> dict:
+    """
+    Mark a batch 'failed' and release its un-cleaned leads so the normal clean
+    flow re-picks them up. Idempotent: leads already cleaned are untouched, and
+    a lead with batch_id=NULL is simply eligible for select_uncleaned_leads.
+    The batch row is flipped to 'failed' FIRST so the poller never re-polls it.
+    """
+    existing = db.table("truelist_batches").select("notes").eq("id", batch_id).execute().data or [{}]
+    db.table("truelist_batches").update({
+        "status": "failed",
+        "notes":  ((existing[0].get("notes") or "") + f" | auto-failed+requeued: {reason}")[:2000],
+    }).eq("id", batch_id).execute()
+    # Clear the stale pending_batch marker, then release the batch stamp.
+    db.table("leads").update({"email_status": None}) \
+        .eq("email_truelist_batch_id", batch_id).is_("email_cleaned_at", "null") \
+        .eq("email_status", "pending_batch").execute()
+    res = db.table("leads").update({"email_truelist_batch_id": None}) \
+        .eq("email_truelist_batch_id", batch_id).is_("email_cleaned_at", "null").execute()
+    released = len(res.data or [])
+    logger.warning(f"[requeue_batch_leads] {batch_id}: failed, released {released} leads ({reason})")
+    return {"batch_id": batch_id, "status": "failed", "released": released, "reason": reason}
+
+
 async def recover_batch_stamps(db, api_key: str, batch_id: str) -> dict:
     """
     Recovery path for batches where submit_batch's stamp step silently failed
