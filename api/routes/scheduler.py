@@ -9,6 +9,7 @@ Routes: /kjle/v1/scheduler/*
   3. cost_digest          — daily at 08:00 UTC
   4. stale_cleanup        — daily at 02:00 UTC
   5. email_clean_nightly  — daily at 00:00 UTC (midnight), runs up to 7 hours
+  5a. email_clean_midday  — daily at 12:00 UTC, same logic (2nd daily run)
                             ~16,800 emails/night at 1.5s/email
 
 Call setup_scheduler() inside FastAPI lifespan (main.py).
@@ -200,6 +201,11 @@ JOB_DEFINITIONS = {
     "email_clean_nightly": {
         "description": "Nightly Truelist bulk-batch submitter — submits N x 25K batches via POST /api/v1/batches (midnight UTC)",
         "schedule":    "Daily at 00:00 UTC",
+        "trigger":     "cron",
+    },
+    "email_clean_midday": {
+        "description": "Second daily Truelist bulk-batch submitter (12h offset from email_clean_nightly) - same selector, excludes leads already stamped with a batch id",
+        "schedule":    "Daily at 12:00 UTC",
         "trigger":     "cron",
     },
     "email_clean_poll_batches": {
@@ -1273,6 +1279,18 @@ async def job_email_clean_nightly() -> dict:
     }
     logger.info(f"[{job_name}] Done. {result}")
     return result
+
+
+async def job_email_clean_midday() -> dict:
+    """
+    Second daily email-clean run (12:00 UTC, 12h after the 00:00 UTC run).
+    Runs the identical job_email_clean_nightly logic. Double-submit safety:
+    the selectors only return leads with email_truelist_batch_id IS NULL, and
+    submit_batch stamps that column, so leads already in-flight from the
+    00:00 run are never re-submitted. Pacing (>=1s between submissions) is
+    unchanged, so Truelist's 1 req/sec limit holds.
+    """
+    return await job_email_clean_nightly()
 
 
 async def job_email_clean_poll_batches() -> dict:
@@ -4051,6 +4069,7 @@ JOB_FUNCTIONS = {
     "cost_digest":          job_cost_digest,
     "stale_cleanup":        job_stale_cleanup,
     "email_clean_nightly":      job_email_clean_nightly,
+    "email_clean_midday":       job_email_clean_midday,
     "email_clean_poll_batches": job_email_clean_poll_batches,
     "enrich_stage3_nightly":    job_enrich_stage3_nightly,
     # STUBBED 2026-07-19 (Jim): Firecrawl deep-enrichment obsolete post pain-scoring redesign — owner/services/areas unused. Left intact but unscheduled. Re-enable by uncommenting.
@@ -4140,6 +4159,19 @@ def setup_scheduler() -> AsyncIOScheduler:
         name="Nightly Email Clean Submit (Truelist v2)",
         replace_existing=True,
         misfire_grace_time=3600,  # 1-hour grace window
+    )
+
+    # Job 5a: email_clean_midday — second daily run at 12:00 UTC (12h offset).
+    # Same logic as Job 5; row-level batch-id exclusion prevents double-submit.
+    scheduler.add_job(
+        job_email_clean_midday,
+        trigger=CronTrigger(hour=12, minute=0),
+        id="email_clean_midday",
+        name="Midday Email Clean Submit (Truelist v2, 2nd daily run)",
+        replace_existing=True,
+        misfire_grace_time=3600,
+        max_instances=1,
+        coalesce=True,
     )
 
     # Job 5b: email_clean_poll_batches — every 30 minutes
